@@ -1,0 +1,881 @@
+Xueue (Go) - hasil ukur
+
+=================================================================================================
+UPGRADE 8 (25 Des 2026): XCH1, kanal aman di atas TCP (xueue serve / connect).
+Mesin: Xeon 2.1 GHz, 2 vCPU dipakai bersama, go1.27.5.
+=================================================================================================
+
+######## desain singkat (lengkap: SPEC.md bagian 15)
+handshake 1 RTT + konfirmasi: X25519 + ML-KEM-768 ke kunci statis server (.xpk), X25519 + ML-KEM-768 efemeral,
+opsi autentikasi klien (enkapsulasi ke kunci klien). Dua rantai kunci (XUE-MAC, HKDF-SHA-512). Record 16 KiB,
+AES-256-GCM(XUE-AE2), pivot per level (XUE2: 1024/256/64/16/1/1 record, ronde 24..48), padding Padme opsional.
+Sesi: ID + rahasia resume yang diputar tiap sambung ulang, ACK + buffer kirim 4 MiB untuk transmisi ulang, PING
+untuk mendeteksi koneksi diam, half-close (FIN), BYE. Satu goroutine penulis per transport (pembaca tidak menulis).
+
+######## kebenaran
+tools/xueue_channel.py (selftest lolos). Vektor kat_channel_test.go: handshake penuh tanpa/dengan autentikasi klien
+(9 nilai masing-masing), resume (7 nilai), 70 record per level 1..6 (melewati pivot di level 3..6). Go cocok
+dengan referensi pada percobaan pertama. Interop nyata lintas arsitektur: server amd64 <-> klien s390x
+(big-endian, qemu), level 6, 3 MB + 2 MB dua arah: utuh.
+
+######## uji serangan dan ketahanan (channel_test.go)
+kunci server salah                      -> ErrHandshakeRejected (server menutup; penyebab sengaja tidak dibedakan)
+server palsu menjawab m2 buatan         -> ErrServerKey, sebelum data dikirim
+klien tidak terdaftar / tanpa kunci     -> ditolak
+level: klien 2 + server min 5 => 5; klien 6 + server 3 => 6; klien 1 + server 6 => 6
+record diubah / diulang / ditukar / dihapus oleh MITM (proxy yang memahami bingkai record):
+                                        -> transport diputus, sesi tersambung ulang, data 1 MiB + 3 MiB utuh
+replay pesan resume yang sudah dipakai  -> server tidak menjawab, sesi asli tetap hidup
+konfirmasi resume (m3) hilang           -> resume berikutnya berhasil memakai rahasia tertunda
+putus koneksi berkala (0,4-1,3 MB)      -> 16 MiB + 8 MiB dua arah utuh melewati 87 kali putus
+pindah IP                               -> satu sesi, klien terlihat dari 127.0.0.2, .3, .1 bergantian
+koneksi mati diam-diam (blackhole)      -> terdeteksi lewat PING (KeepAlive 200 ms), transfer selesai 650 ms
+melewati ResumeTimeout                  -> ErrSessionExpired di kedua sisi
+Close saat koneksi terus putus          -> Close kembali hanya setelah 6 MiB terkonfirmasi diterima
+dua arah 24 MiB sekaligus               -> tanpa deadlock
+fuzz parser handshake server 30 s       -> tidak ada panik, tidak ada pesan acak yang diterima
+race detector 3x, uji berulang 10x      -> bersih, tidak ada uji yang goyah
+Bug yang tertangkap di uji sendiri: data race di proxy uji (perilaku diubah saat goroutine proxy berjalan),
+dua uji yang tidak benar-benar memicu skenarionya (server melihat alamat proxy, ambang putus tidak tercapai
+karena ACK digabung), pesan galat menyesatkan untuk klien tidak terdaftar (sekarang ErrHandshakeRejected).
+
+######## CLI
+serve (pipa / -forward / -allow / -min-level), connect (pipa / -listen tunnel / -sk / -level), fingerprint.
+TestCLIServeConnect: proses sungguhan, kunci server salah dan klien tidak terdaftar ditolak (kode 1),
+600 KB + 770 KB dua arah utuh. Demo manual: tunnel level 5 ke server echo TCP, 5 MB utuh.
+
+######## kecepatan (loopback, satu arah, kedua ujung berbagi 2 vCPU, 1 MiB x 64)
+level 3: 60.0 / 60.9 MB/s     level 5: 47.9 / 41.3 MB/s     level 6: 29.9 / 32.8 MB/s
+Dua arah 24 MiB + 24 MiB sekaligus: ~1,0 s.
+
+######## uji platform
+native, GOEXPERIMENT=runtimesecret, race, GOARCH=386, qemu s390x dan arm64: semua lolos (termasuk uji jaringan
+dengan batas waktu di bawah emulasi). vet: windows, darwin, freebsd, openbsd, linux arm/riscv64/mips, plan9.
+
+=================================================================================================
+UPGRADE 7 (25 Des 2026): kebersihan memori yang terukur. xueue doctor, runtime/secret, arena kunci terkunci,
+pindai memori proses, SPEC.md + REVIEW.md.
+Mesin: Xeon 2.1 GHz, 2 vCPU dipakai bersama, go1.27.5, linux/amd64.
+=================================================================================================
+
+######## alat ukur: memscan_test.go (XUEUE_MEMSCAN=1)
+Proses anak mengenkripsi dengan master key yang diketahui, menghapus master, lalu berhenti di titik setelah semua
+kunci seharusnya terhapus. Proses induk membaca seluruh /proc/<pid>/mem (~80 MiB, semua mapping yang bisa dibaca)
+dan mencari salinan utuh setiap kunci: master, K0, kunci rantai per epoch, kunci enc per epoch, kunci AES per
+epoch, commitment (33 target XUE1, 67 target XUE2). XUEUE_MEMSCAN_STRICT=1 membuat uji gagal bila ada sisa
+(dipakai CI untuk build runtimesecret dan untuk XUE1).
+
+######## hasil (salinan kunci tertinggal)
+                                                              XUE1   XUE2
+awal (kode upgrade 6)                                            0   33-34   encS(AES) 15-16, encX 8-14, rantaiS 6-8, master 1
++ state per elemen (literal komposit di aead2.start dan mac
+  meninggalkan IV||kunci di stack temporer; terlihat di debug
+  sebagai kunci diikuti "XUE\x01B...")                             0   ~26     encX 4-7
++ prepareStack 24 KiB sebelum kunci dimuat (pertumbuhan stack
+  goroutine menyalin frame berisi kunci ke stack baru, stack lama
+  dilepas tanpa dinolkan) + burnStack 8 KiB setelahnya             0   16-28   encX 0
++ arena terkunci untuk kunci rantai                              0   22-27   encS(AES) 16-18, rantaiS 6-11
+GOEXPERIMENT=runtimesecret (semua operasi kunci di secret.Do)    0   0       (6 dari 6 pengukuran)
+Sisa build biasa = status internal crypto/aes, crypto/cipher (GCM), HMAC/HKDF di pustaka standar Go, yang tidak
+bisa dihapus dari luar. Percobaan yang gagal: burnStack 16 KiB malah memicu pertumbuhan stack (lebih banyak sisa);
+menulis digest.Sum langsung ke buffer tujuan tidak mengubah hasil terukur (tetap dipertahankan).
+
+######## arena terkunci (locked.go, locked_linux.go)
+mmap anonim 1 halaman, MADV_DONTDUMP (16), MADV_WIPEONFORK (18), mlock. Kunci rantai XUE1 (keyRatchet) dan kedua
+rantai XUE2 (dualRatchet) disimpan di sini; replace() menimpa di tempat, free() menolkan dan mengembalikan slot.
+TestLockedArena: tersedia true, terkunci true (ulimit -l 8 MiB cukup). Di luar Linux atau bila mlock gagal:
+kembali ke heap biasa, status bisa dibaca lewat LockedMemoryStatus().
+
+######## runtime/secret (secret_on.go / secret_off.go)
+Dibungkus secretDo: KDF XUE1 (setup), pivot XUE1/XUE2, worker enkripsi/dekripsi potongan, deriveSecure,
+master password XUE2, XUE-PWKDF, kek XRC1/XRC2, tanda tangan XUE-SIG. Konstanta SecretErasure memberi tahu build.
+Uji penuh dengan GOEXPERIMENT=runtimesecret: native, race, qemu arm64 lolos.
+
+kecepatan CLI, file 200 MB (MB/s, enc/dec), mesin naik-turun:
+                        build biasa           build runtimesecret
+XUE1 level 3            84.6/82.7 .. 109/106  82.0/75.8 .. 86.9/82.2
+XUE2 level 4            67.9/72.1 .. 70.7/73.2  66.7/68.3 .. 68.9/67.6
+XUE2 level 6            24.8/42.8 .. 27.2/49.8  23.2/40.4 .. 27.6/48.6
+Benchmark Go (2s x 2): SecureL4 71.8 vs 71.9, StreamL3WN 86.4 vs 86.5. Kesimpulan: XUE2 tidak berubah, XUE1 0..15%.
+Arena terkunci + prepareStack: tidak ada penurunan terukur (SecureL4 82.5, StreamL3WN 94.7 setelah perubahan).
+
+######## xueue doctor
+Hanya membaca: build runtime/secret, arena terkunci, /proc/swaps (zram / dm-crypt langsung atau di bawah LVM,
+swapfile di disk terenkripsi), hibernasi (/sys/power/state + resume=), enkripsi disk folder home (mountinfo ->
+/sys/dev/block/*/dm/uuid CRYPT-), core dump (RLIMIT_CORE, core_pattern), Yama ptrace_scope, RLIMIT_MEMLOCK.
+Di mesin uji: 2 peringatan di build biasa (tanpa runtime/secret, disk tidak terenkripsi), 1 di build secret.
+Non-Linux: saran BitLocker / FileVault. TestCLIDoctor.
+
+######## bug yang ditemukan di upgrade ini
+- data race pada burnSink (variabel global ditulis dari banyak goroutine worker): ditemukan go test -race,
+  diganti atomic.Uint32. Tidak berbahaya untuk data, tapi CI akan gagal.
+- memscan mode "ratchet" masih membangun dualRatchet dengan []byte setelah tipe diganti ke *lockedKey (compile error).
+
+######## uji
+native, GOEXPERIMENT=runtimesecret, race (biasa dan secret), GOARCH=386, qemu s390x (big-endian), qemu arm64
+(biasa dan secret): semua lolos. go vet: windows amd64/arm64, darwin amd64/arm64, freebsd, openbsd, netbsd,
+linux arm/ppc64le/riscv64/mips/loong64, plan9. Fuzz 7 target x 20 s. Generator Python -> Go: 4 berkas identik.
+Memscan strict: runtimesecret 0/0, XUE1 build biasa 0.
+
+######## dokumen
+SPEC.md: spesifikasi lengkap semua format dari referensi Python (permutasi, IV, sponge, AEAD, JoinAD, TH, XUE1,
+XPW1, XRC1, XUE2, XRC2, PWKDF dan PWKDF-id, padding). REVIEW.md: model ancaman (dicakup / di luar cakupan),
+asumsi, bukti yang ada, 12 pertanyaan untuk reviewer, batas penghapusan memori, cara mengulang, kelemahan yang
+diketahui. README: bagian "Batas penghapusan memori", make build-secret / test-secret / memscan, CI runtime-secret
+(amd64 + arm64 runner).
+
+=================================================================================================
+UPGRADE 6 (25 Des 2026): XUE2 keamanan tinggi (kaskade AES-256-GCM, padding Padme, siluman, level 6
+paranoid, password gaya Argon2id + PBKDF2, XRC2, cek ulang anti-fault, kebersihan memori).
+Mesin: Xeon 2.1 GHz, 2 vCPU dipakai bersama, go1.27.5.
+=================================================================================================
+
+######## kebenaran
+Referensi Python baru tools/xueue_secure.py (selftest lolos: level 1..6 x padding x siluman, password biasa dan
+siluman, penolakan key/password/parameter salah). AES-GCM di referensi dari paket cryptography; HKDF dan PBKDF2
+dari hashlib/hmac. Vektor kat_secure_test.go: Padme 11, PWKDF-id 3, master password 1, XUE2 126
+(termasuk satu ukuran yang melewati pivot per level), XUE2 password 2 (biasa dan siluman), bungkus XRC2 1.
+Ketidakcocokan spesifikasi yang tertangkap saat pengembangan: Go memaksa padding di level 6, referensi Python
+belum; referensi diselaraskan dan vektor dibangkitkan ulang. Lubang desain yang diperbaiki sebelum kode Go:
+master password siluman semula bergantung pada header yang belum bisa dibaca.
+
+######## bukti sifat keamanan (tes)
+kaskade: setelah lapisan AES dikupas dengan kunci AES yang 'bocor', plaintext tidak terlihat; lapisan dalam hanya
+  terbuka dengan rantai kunci Xueue yang benar (TestSecureCascadeLayersIndependent).
+cek ulang: fault buatan (1 bit terbalik setelah enkripsi) => ErrFaultDetected, potongan rusak tidak tertulis;
+  tanpa cek ulang fault yang sama baru ketahuan saat dekripsi (TestSecureVerifyDetectsFault).
+padding: 42 panjang berbeda (100000..104000) => ukuran file hanya bergantung pada ember Padme; file 0..400 B
+  semuanya berukuran sama (TestSecurePaddingHidesSize).
+siluman, file 20 MB dari isi nol (kasus terburuk):
+  siluman+padding    entropi 7.999992 | khi2 229.3 | rata2 127.491 | korelasi -0.00042 | gzip 1.0003
+  XUE2 biasa         entropi 7.999990 | khi2 282.3 | rata2 127.520 | korelasi -0.00002 | gzip 1.0003
+  /dev/urandom       entropi 7.999991 | khi2 266.1 | rata2 127.510 | korelasi -0.00032 | gzip 1.0003
+  (acak: khi2 ~255 +-23). File siluman tanpa penanda; 108 byte header berubah-ubah antar file (TestStealthLooksRandom).
+kebersihan memori (proses level 6 yang sedang berjalan): batas core dump 0/0; kunci RAM dilewati dengan peringatan
+  karena ulimit -l = 8 MiB (MCL_FUTURE dengan batas kecil bisa membuat program crash).
+
+######## go test -v ./... (ringkas)
+--- PASS: TestAE2KAT (0.00s)
+--- PASS: TestPWKDFKAT (0.00s)
+--- PASS: TestPasswordStream (0.04s)
+--- PASS: TestRecipientKAT (0.00s)
+--- PASS: TestRecipients (0.03s)
+--- PASS: TestLegacyNOL2RoundTrip (0.07s)
+--- PASS: TestLegacyNOL2RejectsTampering (0.10s)
+--- PASS: TestLegacyNOL2NoncePrefixRandom (0.00s)
+--- PASS: TestLegacyNOL2APIEdges (0.02s)
+--- PASS: TestXOFEdges (0.00s)
+--- PASS: TestLegacyPrimitivesMatchFrozenVectors (0.00s)
+--- PASS: TestLegacyNOL3Vectors (0.02s)
+--- PASS: TestLegacyRealFiles (0.00s)
+--- PASS: TestLegacyMinLevel (0.00s)
+--- PASS: TestLevelParamsImmutable (0.00s)
+--- PASS: TestPadmeKAT (0.00s)
+--- PASS: TestPWKDFIDKAT (0.15s)
+--- PASS: TestSecureKAT (0.25s)
+--- PASS: TestSecurePasswordKAT (0.91s)
+--- PASS: TestRC2KAT (0.00s)
+--- PASS: TestSecureAttacks (0.00s)
+--- PASS: TestSecureVerifyDetectsFault (0.00s)
+--- PASS: TestSecurePaddingHidesSize (0.09s)
+--- PASS: TestStealthLooksRandom (0.03s)
+--- PASS: TestSecureRecipients (0.02s)
+--- PASS: TestSecureCascadeLayersIndependent (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.09s)
+--- PASS: TestSigTamperAndWrongKey (0.24s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.09s)
+--- PASS: TestSigKeygenDeterministicAcrossWorkers (0.12s)
+--- PASS: TestConcurrentUse (0.29s)
+--- PASS: TestSignConcurrentNoIndexReuse (0.41s)
+--- PASS: TestSignAfterWipeAndNilVerify (0.01s)
+--- PASS: TestSignVerifyReader (0.05s)
+--- PASS: TestStreamKAT (1.02s)
+--- PASS: TestJoinADKAT (0.00s)
+--- PASS: TestStreamAttacks (0.01s)
+--- PASS: TestStreamRandomSalt (0.00s)
+--- PASS: TestRatchetPivotsAndWipes (0.00s)
+--- PASS: TestStreamBatchMemoryBounded (0.00s)
+--- PASS: TestTreeHashKAT (0.11s)
+--- PASS: TestTreeHashBatchBoundary (0.02s)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.04s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.01s)
+--- PASS: TestXOFKAT (0.00s)
+--- PASS: TestMACKAT (0.00s)
+--- PASS: FuzzAE2 (0.00s)
+--- PASS: FuzzOpenFormats (0.00s)
+--- PASS: FuzzLegacyNOL2 (0.01s)
+--- PASS: FuzzSecureOpen (0.00s)
+--- PASS: FuzzParseAndVerify (0.02s)
+--- PASS: FuzzDecryptStream (0.00s)
+--- PASS: FuzzSealOpen (0.00s)
+--- PASS: ExampleSum384 (0.00s)
+--- PASS: ExampleNewAEAD (0.00s)
+--- PASS: ExampleNewMAC (0.00s)
+--- PASS: ExampleXOF (0.00s)
+--- PASS: ExamplePrivateKey_Sign (0.02s)
+--- PASS: ExampleNewStreamWriter (0.00s)
+ok  	xueue	4.334s
+--- PASS: TestCLIRefuseOverwriteKeys (0.05s)
+--- PASS: TestCLISignLockStateAndPerms (0.08s)
+--- PASS: TestCLIConcurrentSignProcesses (0.10s)
+--- PASS: TestCLIDecryptFailureLeavesNothing (0.02s)
+--- PASS: TestCLIStream (0.27s)
+--- PASS: TestCLIPasswordAndRecipients (0.27s)
+--- PASS: TestCLISecure (0.90s)
+ok  	xueue/cmd/xueue	1.691s
+--- PASS: TestBranchEnumeration (0.07s)
+--- PASS: TestLaneInverseAndTables (0.03s)
+--- PASS: TestBoundSanity (1.46s)
+ok  	xueue/cmd/xueueanalyze	1.567s
+
+######## lainnya
+race: ok | GOARCH=386: ok | linux/s390x (big-endian, qemu): ok | linux/arm64 (qemu): ok
+go vet: windows/amd64, darwin/arm64, freebsd/amd64, openbsd/amd64, linux/arm, linux/ppc64le, linux/riscv64: ok
+fuzz 45 dtk: FuzzSecureOpen, FuzzOpenFormats, FuzzDecryptStream, FuzzAE2: ok
+interop s390x <-> amd64: XUE2 level 6 siluman, XUE2 siluman password, XRC2: ok
+
+######## kecepatan CLI, file 200 MB (termasuk I/O; terbaik dari 2)
+enc XUE1 level 3 (pembanding)          87.2 MB/s
+enc / dec XUE2 level 4 (kaskade)       68.8 / 69.2 MB/s
+enc XUE2 siluman + padding level 4     63.2 MB/s   (ukuran 200000000 -> 201474156, +0.7%)
+enc / dec XUE2 level 6 (paranoid)      22.4 / 39.9 MB/s
+pustaka (benchmark, 8 MiB, semua core): XUE2 L4 73.5 MB/s, XUE2 L6 23.7 MB/s
+
+
+=================================================================================================
+UPGRADE 5 (25 Des 2026): ganti nama total NOL -> Xueue, perbaikan bug, kecepatan, fitur password
+dan kunci publik, analisis XUE-AE2. Mesin: Xeon 2.1 GHz, 2 vCPU dipakai bersama, go1.27.5.
+=================================================================================================
+
+######## ganti nama total
+Awalan IV 'NOL' -> 'XUE', penanda file NOL3 -> XUE1, label KDF 'NOL3/...' -> 'XUE1/...', kunci tanda tangan
+NOLK/NOLP -> XUEK/XUEP, modul/paket/CLI nol -> xueue. Semua keluaran berubah. Permutasi tidak berubah.
+Referensi Python diparameterkan (PREFIX, MAGIC); dengan PREFIX='NOL' ia mereproduksi vektor NOL lama persis
+(hash, NOL3 level 5 dengan pivot, XUE-TH, AE2 diperiksa). Vektor Xueue baru dibangkitkan darinya.
+Mode kompatibel (hanya-baca): NOL3, NOL2, NOL1 lewat NewLegacyReader / xueue dec otomatis. Diuji dengan vektor
+beku keluarga NOL dan dengan file asli dari biner NOL versi terakhir (testdata/legacy).
+
+######## bug yang ditemukan dan diperbaiki (masing-masing dengan tes regresi)
+ 1. Memori batch tak terbatas: potongan 16 MiB + 16 worker => penulis dan pembaca masing-masing ~1 GiB, bahkan
+    untuk file 1 byte (terukur: 512 MiB + 512 MiB). Perbaikan: batch dibatasi 32 MiB, buffer penulis tumbuh sesuai
+    data. Tes: TestStreamBatchMemoryBounded.
+ 2. Map publik Levels bisa diubah saat program berjalan; Levels[3] = Level{} => panic 'integer divide by zero'
+    di stream dan parameter format berubah diam-diam. Perbaikan: tabel tidak diekspor, akses lewat LevelParams.
+    Tes: TestLevelParamsImmutable.
+ 3. -min-level bisa dilewati dengan file format lama: 'dec -min-level 4' menerima NOL2 (tanpa pivot). Perbaikan:
+    MinLevel berlaku di NewLegacyReader (NOL3 dengan levelnya, NOL2/NOL1 = level 0). Tes: TestLegacyMinLevel + CLI.
+ 4. Awalan galat dobel di CLI ('nol: nol: ...', sejak versi NOL). Tes CLI memeriksa hanya satu awalan.
+
+######## kecepatan per core
+Rangkaian S-box ringkas di permute (7 AND + 17 XOR per separuh, diperiksa tuntas terhadap ANF di generator):
+A/B dalam satu biner, 10 kali: median 529.0 -> 481.1 ns (~9%), tercepat 461.2 -> 362.8 ns; hasil identik.
+Dicoba dan TIDAK dipakai (tidak ada untung yang terbukti): GOAMD64=v3, PGO.
+Instruksi permute per ronde: MOVQ 169 -> 159; permutasi sudah dekat batas throughput ALU (~4.7 op/siklus).
+
+######## fitur baru
+XPW1: enkripsi dengan password, XUE-PWKDF gaya Argon2i (default 32 MiB, 3 putaran, ~1.3 dtk). 4 vektor Python.
+      Prompt tanpa echo diuji lewat pseudo-terminal: password tidak tampil, konfirmasi beda ditolak.
+XRC1: enkripsi untuk penerima kunci publik, hibrida X25519 + ML-KEM-768 (pustaka standar Go), 1..64 penerima;
+      penggabung kunci dan pembungkus dicocokkan ke referensi Python. Stanza ditukar/dihapus/diubah: ditolak.
+go.mod naik ke go 1.24 (crypto/mlkem).
+
+######## analisis keamanan: serangan kubus nonce pilihan (xueueanalyze noncecube)
+Kubus 2^20 nonce, 4 key:
+  r=4: XUE-AE 128/128 nol, XUE-AE2 256/256 nol => distinguisher
+  r=5..8: XUE-AE 10-14/128, XUE-AE2 15-19/256 (acak ~6.2%) => seperti acak
+Kubus 2^20 nonce, 8 key (acak ~0.4%):
+  r=4: keduanya 100% => distinguisher; r=5: AE 1/128, AE2 0/256; r=6: 0/128, 0/256 => seperti acak
+Kesimpulan: keluaran AE2 yang 2x lebih lebar tidak menambah ronde yang bocor; margin 19 ronde dari 24.
+
+######## go test -v ./... (ringkas)
+--- PASS: TestAE2KAT (0.00s)
+--- PASS: TestPWKDFKAT (0.01s)
+--- PASS: TestPasswordStream (0.02s)
+--- PASS: TestRecipientKAT (0.00s)
+--- PASS: TestRecipients (0.02s)
+--- PASS: TestLegacyNOL2RoundTrip (0.03s)
+--- PASS: TestLegacyNOL2RejectsTampering (0.05s)
+--- PASS: TestLegacyNOL2NoncePrefixRandom (0.00s)
+--- PASS: TestLegacyNOL2APIEdges (0.02s)
+--- PASS: TestXOFEdges (0.00s)
+--- PASS: TestLegacyPrimitivesMatchFrozenVectors (0.00s)
+--- PASS: TestLegacyNOL3Vectors (0.01s)
+--- PASS: TestLegacyRealFiles (0.00s)
+--- PASS: TestLegacyMinLevel (0.00s)
+--- PASS: TestLevelParamsImmutable (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.09s)
+--- PASS: TestSigTamperAndWrongKey (0.24s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.06s)
+--- PASS: TestSigKeygenDeterministicAcrossWorkers (0.09s)
+--- PASS: TestConcurrentUse (0.22s)
+--- PASS: TestSignConcurrentNoIndexReuse (0.33s)
+--- PASS: TestSignAfterWipeAndNilVerify (0.01s)
+--- PASS: TestSignVerifyReader (0.04s)
+--- PASS: TestStreamKAT (0.95s)
+--- PASS: TestJoinADKAT (0.00s)
+--- PASS: TestStreamAttacks (0.01s)
+--- PASS: TestStreamRandomSalt (0.00s)
+--- PASS: TestRatchetPivotsAndWipes (0.00s)
+--- PASS: TestStreamBatchMemoryBounded (0.00s)
+--- PASS: TestTreeHashKAT (0.08s)
+--- PASS: TestTreeHashBatchBoundary (0.02s)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.05s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.01s)
+--- PASS: TestXOFKAT (0.00s)
+--- PASS: TestMACKAT (0.00s)
+--- PASS: FuzzAE2 (0.00s)
+--- PASS: FuzzOpenFormats (0.00s)
+--- PASS: FuzzLegacyNOL2 (0.01s)
+--- PASS: FuzzParseAndVerify (0.01s)
+--- PASS: FuzzDecryptStream (0.00s)
+--- PASS: FuzzSealOpen (0.00s)
+--- PASS: ExampleSum384 (0.00s)
+--- PASS: ExampleNewAEAD (0.00s)
+--- PASS: ExampleNewMAC (0.00s)
+--- PASS: ExampleXOF (0.00s)
+--- PASS: ExamplePrivateKey_Sign (0.01s)
+--- PASS: ExampleNewStreamWriter (0.00s)
+ok  	xueue	2.425s
+--- PASS: TestCLIRefuseOverwriteKeys (0.06s)
+--- PASS: TestCLISignLockStateAndPerms (0.09s)
+--- PASS: TestCLIConcurrentSignProcesses (0.10s)
+--- PASS: TestCLIDecryptFailureLeavesNothing (0.02s)
+--- PASS: TestCLIStream (0.25s)
+--- PASS: TestCLIPasswordAndRecipients (0.37s)
+ok  	xueue/cmd/xueue	0.890s
+--- PASS: TestBranchEnumeration (0.09s)
+--- PASS: TestLaneInverseAndTables (0.06s)
+--- PASS: TestBoundSanity (0.79s)
+ok  	xueue/cmd/xueueanalyze	0.951s
+
+######## lainnya
+race: ok | GOARCH=386: ok | linux/s390x (big-endian, qemu): ok | linux/arm64 (qemu): ok
+go vet: windows/amd64, darwin/arm64, freebsd/amd64, linux/arm, linux/ppc64le, linux/riscv64: ok
+fuzz 40 dtk: FuzzSealOpen, FuzzAE2, FuzzDecryptStream, FuzzLegacyNOL2, FuzzParseAndVerify, FuzzOpenFormats: ok
+interop s390x <-> amd64: XPW1 dua arah, XRC1 (dua penerima di arsitektur berbeda), XUE1: ok
+
+######## xueueanalyze ct (10^6 pengukuran)
+== uji waktu konstan gaya dudect (1000000 pengukuran per target, uji-t Welch, ambang |t| = 4.5) ==
+ target                                                                                 |   max|t| | |t| mentah | hasil
+ KONTROL POSITIF (sengaja bocor): banding berhenti di byte beda, beda di byte 0 vs 63   |  10715.1 |   -139.7 | terdeteksi (alat ukur cukup peka)
+ XUE-P 24 ronde: state nol vs state acak                                                |      1.8 |      0.2 | tidak terdeteksi bocor
+ XUE-AE seal 64 B: key nol vs key acak                                                  |      2.9 |      1.0 | tidak terdeteksi bocor
+ XUE-AE seal 64 B: plaintext nol vs plaintext acak                                      |      2.7 |      2.7 | tidak terdeteksi bocor
+ XUE-AE open 64 B: tag salah di byte pertama vs byte terakhir                           |      1.4 |     -1.4 | tidak terdeteksi bocor
+ XUE-AE2 seal 64 B: key nol vs key acak                                                 |      1.7 |      1.1 | tidak terdeteksi bocor
+ XUE-AE2 open 64 B: tag salah di byte pertama vs byte terakhir                          |      1.4 |      0.1 | tidak terdeteksi bocor
+ XUE-H 64 B: pesan nol vs pesan acak                                                    |      1.5 |      0.3 | tidak terdeteksi bocor
+
+######## kecepatan CLI, file 200 MB (termasuk I/O; terbaik dari 2)
+enc XUE1 level 3 -j 1 / semua core      60.6 / 108.3 MB/s
+dec XUE1 level 3 semua core             103.9 MB/s
+enc XUE1 level 5 semua core             80.7 MB/s
+enc / dec XRC1 semua core               111.0 / 124.7 MB/s
+enc XPW1 default                        69.2 MB/s (termasuk ~1.3 dtk KDF)
+hash XUE-H / hash -tree                 34.7 / 60.1 MB/s
+memori puncak semua proses              37.3 MB (termasuk 32 MiB KDF password)
+Catatan: lebih tinggi dari upgrade 4 (80 MB/s) karena S-box ringkas DAN beban server yang naik-turun.
+
+=================================================================================================
+RIWAYAT (sebelum ganti nama, masih bernama NOL)
+=================================================================================================
+
+=================================================================================================
+UPGRADE 4 (25 Des 2026): NOL3 (paralel, pivot kunci bertingkat, key commitment, AD banyak bagian),
+NOL-AE2 (rate 32), NOL-TH (hash pohon paralel). Mesin: Xeon 2.1 GHz, 2 vCPU, go1.27.5.
+=================================================================================================
+
+######## kebenaran
+Referensi Python baru tools/nol3.py (selftest lolos); vektor uji kat3_test.go dibangkitkan darinya:
+  NOL-AE2: 42 vektor (pt 0..100 B, AD 0..40 B, 24 dan 32 ronde), juga diuji in-place dan tamper
+  JoinAD: 7 vektor (termasuk 12 bagian)
+  NOL3: 30 vektor (level 1..5 x 6 ukuran, 12 bagian AD), tiap level punya ukuran yang melewati >= 1 pivot;
+        dicocokkan untuk worker 1/2/3/7 dan pola Write berbeda
+  NOL-TH: 12 vektor (0 B s.d. 50000 B, digest 48 dan 32), worker 1/2/5, Sum di tengah tidak mengubah state
+Bug yang tertangkap saat pengembangan: pivot menghapus kunci epoch lama sebelum potongan sebelumnya di batch yang
+sama selesai dienkripsi. Enkripsi dan dekripsi sama-sama salah dengan cara yang sama, jadi uji round-trip dan
+uji serangan tetap lolos; yang menangkap adalah vektor referensi Python (level 5, 3000 B). Sudah diperbaiki.
+
+######## go test -v ./... (ringkas)
+--- PASS: TestAE2KAT (0.00s)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.05s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.01s)
+--- PASS: TestXOFKAT (0.00s)
+--- PASS: TestMACKAT (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.08s)
+--- PASS: TestSigTamperAndWrongKey (0.19s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.07s)
+--- PASS: TestSigKeygenDeterministicAcrossWorkers (0.09s)
+--- PASS: TestConcurrentUse (0.20s)
+--- PASS: TestSignConcurrentNoIndexReuse (0.34s)
+--- PASS: TestSignAfterWipeAndNilVerify (0.01s)
+--- PASS: TestSignVerifyReader (0.04s)
+--- PASS: TestStream3KAT (1.01s)
+--- PASS: TestJoinADKAT (0.00s)
+--- PASS: TestStream3Attacks (0.00s)
+--- PASS: TestStream3RandomSalt (0.00s)
+--- PASS: TestRatchetPivotsAndWipes (0.00s)
+--- PASS: TestStreamRoundTrip (0.05s)
+--- PASS: TestStreamRejectsTampering (0.06s)
+--- PASS: TestStreamNoncePrefixRandom (0.00s)
+--- PASS: TestStreamAPIEdges (0.03s)
+--- PASS: TestXOFEdges (0.00s)
+--- PASS: TestTreeHashKAT (0.09s)
+--- PASS: TestTreeHashBatchBoundary (0.02s)
+--- PASS: FuzzAE2 (0.00s)
+--- PASS: FuzzSealOpen (0.00s)
+--- PASS: FuzzParseAndVerify (0.02s)
+--- PASS: FuzzDecryptStream3 (0.00s)
+--- PASS: FuzzDecryptStream (0.01s)
+--- PASS: ExampleSum384 (0.00s)
+--- PASS: ExampleNewAEAD (0.00s)
+--- PASS: ExampleNewMAC (0.00s)
+--- PASS: ExampleXOF (0.00s)
+--- PASS: ExampleNewStreamWriter (0.00s)
+--- PASS: ExamplePrivateKey_Sign (0.02s)
+--- PASS: ExampleNewStreamWriter3 (0.00s)
+ok  	nol	2.396s
+--- PASS: TestCLIRefuseOverwriteKeys (0.04s)
+--- PASS: TestCLISignLockStateAndPerms (0.06s)
+--- PASS: TestCLIConcurrentSignProcesses (0.06s)
+--- PASS: TestCLIDecryptFailureLeavesNothing (0.02s)
+--- PASS: TestCLINOL3 (0.24s)
+ok  	nol/cmd/nol	0.427s
+--- PASS: TestBranchEnumeration (0.08s)
+--- PASS: TestLaneInverseAndTables (0.06s)
+--- PASS: TestBoundSanity (0.86s)
+ok  	nol/cmd/nolanalyze	1.009s
+
+######## lainnya
+race: ok | GOARCH=386: ok | linux/s390x (big-endian, qemu): ok | linux/arm64 (qemu): ok
+fuzz 40 dtk: FuzzAE2, FuzzDecryptStream3, FuzzDecryptStream, FuzzSealOpen, FuzzParseAndVerify: ok
+nolanalyze ct (10^6 pengukuran): NOL-AE2 seal |t| 0.8, NOL-AE2 open |t| 1.7 (ambang 4.5); kontrol positif |t| 8254
+interop: NOL3 s390x <-> amd64 dua arah ok, NOL-TH identik; NOL2 versi sebelumnya <-> versi ini dua arah ok
+
+######## kecepatan pustaka (benchmark, terbaik dari 2)
+BenchmarkHash8M-2          32.63 MB/s
+BenchmarkSeal1_64K-2       33.26 MB/s
+BenchmarkSeal2_64K-2       71.50 MB/s
+BenchmarkStream2-2         32.11 MB/s
+BenchmarkStream3L3W1-2     65.64 MB/s
+BenchmarkStream3L3WN-2     94.79 MB/s
+BenchmarkStream3L5WN-2     78.96 MB/s
+BenchmarkTreeHashWN-2      46.47 MB/s
+  (W1 = 1 worker, WN = semua core; Stream* atas 8 MiB; Seal1/Seal2 = NOL-AE / NOL-AE2 per potongan 64 KiB)
+
+######## kecepatan CLI, file 200 MB acak (termasuk I/O disk; terbaik dari 2)
+enc NOL2 (format lama, 1 core)        29.8 MB/s
+enc NOL3 level 1 -j 1 / semua          56.8 / 78.3 MB/s   (1.9x / 2.6x NOL2)
+enc NOL3 level 3 -j 1 / semua          56.1 / 80.0 MB/s   (1.9x / 2.7x)
+enc NOL3 level 5 -j 1 / semua          47.7 / 63.6 MB/s   (1.6x / 2.1x)
+dec NOL2 / NOL3 level 3                29.4 / 80.3 MB/s
+hash NOL-H / hash -tree                30.0 / 44.6 MB/s
+memori puncak semua proses             13.5 MB
+Skala mesin ini sendiri (permutasi murni, tanpa kode NOL3): 1 -> 2 goroutine = 1.59x, 2.45x, 1.69x (3 kali ukur).
+Perkiraan, BELUM diukur: laptop 6-8 core fisik => NOL3 sekitar 10-14x NOL2.
+
+
+=================================================================================================
+UPGRADE 3 (25 Des 2026): perbaikan bug (fokus: tanda tangan berstatus dan CLI)
+=================================================================================================
+
+Bug yang ditemukan dan diperbaiki (tiap bug punya tes regresi):
+ 1. PrivateKey.Sign dari banyak goroutine bisa memakai indeks yang sama (data race pada idx).
+    Bukti sebelum perbaikan: go test -race => DATA RACE dan 'indeks dipakai 2 kali'.
+    Perbaikan: indeks dipesan di bawah mutex. Tes: TestSignConcurrentNoIndexReuse (8 goroutine, 80 percobaan, 64 indeks).
+ 2. Dua proses 'nol sign' bersamaan pada satu kunci memakai indeks yang sama.
+    Bukti dengan biner upgrade 2: 12 proses paralel => 2 berhasil, KEDUANYA indeks yang sama; 10 lainnya gagal
+    karena saling menimpa sk.tmp. Perbaikan: lock <sk>.lock (O_EXCL). Tes: TestCLIConcurrentSignProcesses.
+ 3. Rename state kunci tidak di-fsync di level direktori: crash setelah tanda tangan keluar bisa mengembalikan
+    state lama => indeks terpakai ulang. Perbaikan: fsync direktori setelah rename (kecuali Windows).
+ 4. writeFileAtomic memakai nama tetap <file>.tmp dengan O_TRUNC: izin file .tmp sisa lama (mis. 0666) terbawa ke
+    kunci privat. Perbaikan: file sementara bernama acak, izin diset eksplisit. Tes: TestCLISignLockStateAndPerms.
+ 5. 'keygen -o' dan 'sig-keygen' menimpa kunci yang sudah ada tanpa peringatan. Perbaikan: ditolak kecuali -force.
+    Tes: TestCLIRefuseOverwriteKeys.
+ 6. Kecil: Verify(nil, ...) panic; Sign setelah Wipe membakar indeks dengan galat tak jelas (sekarang ErrWiped,
+    indeks tidak terpakai); 'nol sign -' menulis ke file bernama '-.nolsig' (sekarang ke stdout).
+
+ 7. 'nol sign' dan 'nol verify' memuat seluruh file ke memori (file 400 MB => RSS 385 MB; file besar bisa kehabisan
+    memori). Perbaikan: SignReader (dua kali baca dengan Seek) dan VerifyReader (sekali baca); format tanda tangan
+    TIDAK berubah: tanda tangan dari kode lama dan baru identik byte demi byte (7 pesan, 0 B s.d. 70000 B).
+    Sesudah: sign dan verify 400 MB => RSS 13 MB. Tes: TestSignVerifyReader.
+    Diperiksa sekalian: header NOL2 palsu yang meminta potongan 16 MiB hanya membuat dec memakai 35 MB lalu ditolak.
+
+######## uji lintas arsitektur Linux (qemu-user 8.2.2), semua paket lolos:
+  linux/s390x (big-endian) | linux/ppc64 (big-endian) | linux/arm64 | linux/arm (32-bit) | linux/386 (32-bit)
+  perintah: NOL_EXEC=qemu-s390x GOARCH=s390x go test -exec qemu-s390x ./...
+  interop s390x <-> amd64: enkripsi/dekripsi dua arah, tanda tangan silang dengan file kunci yang sama, dan hash/xof/mac
+  identik. Tes CLI sekarang mendukung NOL_EXEC (sebelumnya gagal "exec format error" di bawah emulator; bukan bug NOL).
+
+Diperiksa dan tidak ditemukan bug: hash, AEAD (termasuk aliasing dst), XOF, MAC, stream NOL2 (kasus tepi API,
+galat penulis, Read setelah EOF/galat), parser kunci (fuzz baru FuzzParseAndVerify).
+
+######## go test -v ./... (ringkas)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.03s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.00s)
+--- PASS: TestXOFKAT (0.00s)
+--- PASS: TestMACKAT (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.08s)
+--- PASS: TestSigTamperAndWrongKey (0.23s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.07s)
+--- PASS: TestSigKeygenDeterministicAcrossWorkers (0.09s)
+--- PASS: TestConcurrentUse (0.22s)
+--- PASS: TestSignConcurrentNoIndexReuse (0.46s)
+--- PASS: TestSignAfterWipeAndNilVerify (0.02s)
+--- PASS: TestSignVerifyReader (0.05s)
+--- PASS: TestStreamRoundTrip (0.03s)
+--- PASS: TestStreamRejectsTampering (0.08s)
+--- PASS: TestStreamNoncePrefixRandom (0.00s)
+--- PASS: TestStreamAPIEdges (0.02s)
+--- PASS: TestXOFEdges (0.00s)
+--- PASS: FuzzSealOpen (0.00s)
+--- PASS: FuzzParseAndVerify (0.02s)
+--- PASS: FuzzDecryptStream (0.01s)
+--- PASS: ExampleSum384 (0.00s)
+--- PASS: ExampleNewAEAD (0.00s)
+--- PASS: ExampleNewMAC (0.00s)
+--- PASS: ExampleXOF (0.00s)
+--- PASS: ExampleNewStreamWriter (0.00s)
+--- PASS: ExamplePrivateKey_Sign (0.02s)
+ok  	nol	1.447s
+--- PASS: TestCLIRefuseOverwriteKeys (0.04s)
+--- PASS: TestCLISignLockStateAndPerms (0.06s)
+--- PASS: TestCLIConcurrentSignProcesses (0.10s)
+--- PASS: TestCLIDecryptFailureLeavesNothing (0.02s)
+ok  	nol/cmd/nol	0.220s
+--- PASS: TestBranchEnumeration (0.05s)
+--- PASS: TestLaneInverseAndTables (0.03s)
+--- PASS: TestBoundSanity (1.21s)
+ok  	nol/cmd/nolanalyze	1.290s
+
+######## lainnya
+GOARCH=386 go test ./...           : ok
+CGO_ENABLED=1 go test -race ./...  : ok
+go vet untuk linux/arm64, linux/arm, windows/amd64, darwin/arm64, linux/s390x, freebsd/amd64 : ok
+fuzz 40 dtk per target: FuzzSealOpen ok, FuzzParseAndVerify ok, FuzzDecryptStream ok
+CI ditambah: uji di windows-latest dan macos-latest, fuzz FuzzParseAndVerify.
+
+
+=================================================================================================
+UPGRADE 2 (25 Des 2026): XOF, MAC, stream di pustaka, bound DP, contoh, Makefile, CI
+mesin: Intel(R) Xeon(R) Processor @ 2.10GHz, 2 core, go1.27.5 linux/amd64
+=================================================================================================
+
+######## go test -v ./... (ringkas)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.03s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.01s)
+--- PASS: TestXOFKAT (0.00s)
+--- PASS: TestMACKAT (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.08s)
+--- PASS: TestSigTamperAndWrongKey (0.31s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.12s)
+--- PASS: TestSigKeygenDeterministicAcrossWorkers (0.14s)
+--- PASS: TestConcurrentUse (0.22s)
+--- PASS: TestStreamRoundTrip (0.04s)
+--- PASS: TestStreamRejectsTampering (0.05s)
+--- PASS: TestStreamNoncePrefixRandom (0.00s)
+--- PASS: FuzzSealOpen (0.00s)
+--- PASS: FuzzDecryptStream (0.01s)
+--- PASS: ExampleSum384 (0.00s)
+--- PASS: ExampleNewAEAD (0.00s)
+--- PASS: ExampleNewMAC (0.00s)
+--- PASS: ExampleXOF (0.00s)
+--- PASS: ExampleNewStreamWriter (0.00s)
+--- PASS: ExamplePrivateKey_Sign (0.03s)
+ok  	nol	1.047s
+--- PASS: TestBranchEnumeration (0.05s)
+--- PASS: TestLaneInverseAndTables (0.03s)
+--- PASS: TestBoundSanity (1.03s)
+ok  	nol/cmd/nolanalyze	1.110s
+
+######## CGO_ENABLED=1 go test -race ./...   : ok (nol 3.4 dtk, nol/cmd/nolanalyze 11.1 dtk)
+######## go test -cover .                    : 92.4% of statements
+######## fuzz FuzzDecryptStream 30 dtk (versi pustaka): tidak ada panic, tidak ada ciphertext palsu diterima
+######## build tambahan: linux/s390x (big-endian) dan freebsd/amd64 ok. Uji di big-endian belum dijalankan (tanpa qemu).
+
+######## kompatibilitas
+NOL2 dari CLI upgrade 1 -> didekripsi versi ini, dan sebaliknya: ok untuk 0 B, 65536 B (pas satu potongan), 300000 B
+NOL1 (format pertama) masih terdekripsi
+Vektor uji lama (permutasi, hash, AEAD) tidak berubah. Vektor baru XOF dan MAC dibangkitkan dari tools/nol.py.
+XOF('abc') 16 byte = 43cb9ace47127f953bf7c8e0c6803303, sama dengan sesi pengembangan paralel (definisi XOF sama).
+
+######## benchmark (min dari 4 kali)
+Permute24 433.8 ns | Hash1K 31.6 MB/s | Seal1K 32.7 MB/s | Open1K 35.3 MB/s | XOF1K 36.7 MB/s | MAC1K 35.6 MB/s
+CLI dec 100 MB: 2.93 dtk (versi upgrade 1 di mesin yang sama: 2.94 dtk; loop open baru tidak terasa di CLI)
+
+######## nolanalyze -k 5 bound (2 dtk)
+
+== batas bawah TERBUKTI (relaksasi) jumlah S-box aktif, tabel lane eksak sampai bobot 5, hingga 24 ronde ==
+  diferensial: uji kewarasan tabel lane (L vs L^-1) selisih = 0 [1 dtk]
+  linear: uji kewarasan tabel lane (L vs L^-1) selisih = 0 [2 dtk]
+ ronde |  diferensial: S-box aktif >= | prob <= | linear: S-box aktif >= | |korelasi| <=
+     1 |             1                | 2^-2    |            1           | 2^-1
+     2 |             6                | 2^-12   |            6           | 2^-6
+     3 |            11                | 2^-22   |           11           | 2^-11
+     4 |            16                | 2^-32   |           16           | 2^-16
+     5 |            21                | 2^-42   |           21           | 2^-21
+     6 |            26                | 2^-52   |           26           | 2^-26
+     7 |            31                | 2^-62   |           31           | 2^-31
+     8 |            36                | 2^-72   |           36           | 2^-36
+     9 |            41                | 2^-82   |           41           | 2^-41
+    10 |            46                | 2^-92   |           46           | 2^-46
+    11 |            51                | 2^-102  |           51           | 2^-51
+    12 |            56                | 2^-112  |           56           | 2^-56
+    13 |            61                | 2^-122  |           61           | 2^-61
+    14 |            66                | 2^-132  |           66           | 2^-66
+    15 |            71                | 2^-142  |           71           | 2^-71
+    16 |            76                | 2^-152  |           76           | 2^-76
+    17 |            81                | 2^-162  |           81           | 2^-81
+    18 |            86                | 2^-172  |           86           | 2^-86
+    19 |            91                | 2^-182  |           91           | 2^-91
+    20 |            96                | 2^-192  |           96           | 2^-96
+    21 |           101                | 2^-202  |          101           | 2^-101
+    22 |           106                | 2^-212  |          106           | 2^-106
+    23 |           111                | 2^-222  |          111           | 2^-111
+    24 |           116                | 2^-232  |          116           | 2^-116
+  kewarasan: batas bawah <= jalur nyata dari SAT untuk 1..3 ronde (1, 6, 30 diferensial; 1, 6, 25 linear)
+  (relaksasi: kolom antar-lane dianggap boleh berimpit sempurna, jadi angka sebenarnya lebih tinggi)
+
+######## nolanalyze -k 6 bound (22 dtk): angka identik dengan -k 5 untuk semua ronde 1..24
+
+######## gabungan batas 24 ronde (diambil yang terbesar dari dua bukti independen)
+  diferensial: DP 116 vs SAT 8 x 14 = 112  => >= 116 S-box aktif, prob jalur tunggal <= 2^-232
+  linear:      DP 116 vs SAT 8 x 13 = 104  => >= 116 S-box aktif, |korelasi| jalur tunggal <= 2^-116
+  3 ronde: SAT lebih ketat (14 / 13) daripada DP (11 / 11).
+
+
+=================================================================================================
+UPGRADE 1 (25 Des 2026; mesin: Intel(R) Xeon(R) Processor @ 2.10GHz, 2 core, go1.27.5 linux/amd64)
+=================================================================================================
+
+######## go test -v ./... (ringkas)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.04s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestPermuteFastMatchesRound (0.01s)
+--- PASS: TestSigRoundTripAndExhaustion (0.09s)
+--- PASS: TestSigTamperAndWrongKey (0.25s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.06s)
+--- PASS: FuzzSealOpen (0.00s)
+ok  	nol	0.463s
+--- PASS: TestStreamRoundTrip (0.06s)
+--- PASS: TestStreamRejectsTampering (0.05s)
+--- PASS: TestStreamNoncePrefixRandom (0.00s)
+--- PASS: FuzzDecryptStream (0.01s)
+ok  	nol/cmd/nol	0.130s
+
+######## GOARCH=386 go test ./...  (32-bit)
+ok  	nol
+ok  	nol/cmd/nol
+
+######## cross-compile go build ./...
+ok: linux/amd64 linux/arm64 linux/386 linux/arm darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+######## benchmark (min dari 5 kali)
+BenchmarkPermute24      456.6 ns/op   (di mesin yang sama: jalur lama Round berulang ~504 ns, jalur cepat 444-457 ns => ~10-12% lebih cepat)
+BenchmarkHash1K         34.4 MB/s
+BenchmarkSeal1K         32.0 MB/s
+BenchmarkSigKeygenH6    115 ms   (2 core, paralel)
+BenchmarkSigSign        3.52 ms
+BenchmarkSigVerify      1.77 ms
+Catatan: satu ronde ~200 operasi 64-bit dengan rantai dependensi pendek; tanpa SIMD/assembly sisa ruang optimasi kecil.
+
+######## CLI streaming (format NOL2)
+file acak 5 MB: enc -> dec identik; ciphertext 5002480 byte (header 16 + 77 tag x 32)
+file 200 MB: enc 6.6 dtk (30 MB/s), dec 10.4 dtk (saat 2 solver SAT jalan di latar), max RSS 13.3 MB
+ciphertext dipotong di 1 MB: ditolak, kode keluar 1, file tujuan tidak dibuat
+AD salah: ditolak, kode keluar 1
+file kosong lewat stdin/stdout: round-trip 0 byte
+file format lama NOL1: masih terdekripsi
+fuzz FuzzDecryptStream 60 dtk: tidak ada panic, tidak ada ciphertext palsu yang diterima
+
+######## nolanalyze ct
+
+== uji waktu konstan gaya dudect (1000000 pengukuran per target, uji-t Welch, ambang |t| = 4.5) ==
+ target                                                                                 |   max|t| | |t| mentah | hasil
+ KONTROL POSITIF (sengaja bocor): banding berhenti di byte beda, beda di byte 0 vs 63   |   8377.1 |   -177.2 | terdeteksi (alat ukur cukup peka)
+ NOL-P 24 ronde: state nol vs state acak                                                |      1.4 |      1.0 | tidak terdeteksi bocor
+ NOL-AE seal 64 B: key nol vs key acak                                                  |      1.5 |      0.5 | tidak terdeteksi bocor
+ NOL-AE seal 64 B: plaintext nol vs plaintext acak                                      |      2.4 |     -1.1 | tidak terdeteksi bocor
+ NOL-AE open 64 B: tag salah di byte pertama vs byte terakhir                           |      1.1 |     -1.0 | tidak terdeteksi bocor
+ NOL-H 64 B: pesan nol vs pesan acak                                                    |      1.8 |      1.8 | tidak terdeteksi bocor
+
+######## tools/bound3.py: bukti batas bawah S-box aktif jalur 3 ronde (SAT, CaDiCaL 1.9.5 lewat python-sat)
+Tiap baris 'TIDAK ADA' = solver membuktikan UNSAT: tidak ada jalur 3 ronde dengan S-box aktif sebanyak itu atau kurang.
+Dua proses paralel (diff dan lin), dihentikan setelah ~23 menit karena langkah berikutnya diperkirakan ~50 menit.
+diff r=3: 110317 klausa, batas waktu 2400 dtk
+  TIDAK ADA jalur <= 5 aktif  => terbukti >= 6   (1.2 dtk, total 1)
+  TIDAK ADA jalur <= 6 aktif  => terbukti >= 7   (1.4 dtk, total 3)
+  TIDAK ADA jalur <= 7 aktif  => terbukti >= 8   (1.9 dtk, total 5)
+  TIDAK ADA jalur <= 8 aktif  => terbukti >= 9   (1.9 dtk, total 6)
+  TIDAK ADA jalur <= 9 aktif  => terbukti >= 10   (5.1 dtk, total 11)
+  TIDAK ADA jalur <= 10 aktif  => terbukti >= 11   (20.4 dtk, total 32)
+  TIDAK ADA jalur <= 11 aktif  => terbukti >= 12   (53.8 dtk, total 86)
+  TIDAK ADA jalur <= 12 aktif  => terbukti >= 13   (187.7 dtk, total 273)
+  TIDAK ADA jalur <= 13 aktif  => terbukti >= 14   (745.3 dtk, total 1019)
+lin r=3: 96493 klausa, batas waktu 2400 dtk
+  TIDAK ADA jalur <= 5 aktif  => terbukti >= 6   (1.3 dtk, total 1)
+  TIDAK ADA jalur <= 6 aktif  => terbukti >= 7   (0.3 dtk, total 2)
+  TIDAK ADA jalur <= 7 aktif  => terbukti >= 8   (0.7 dtk, total 2)
+  TIDAK ADA jalur <= 8 aktif  => terbukti >= 9   (3.7 dtk, total 6)
+  TIDAK ADA jalur <= 9 aktif  => terbukti >= 10   (9.1 dtk, total 15)
+  TIDAK ADA jalur <= 10 aktif  => terbukti >= 11   (36.0 dtk, total 51)
+  TIDAK ADA jalur <= 11 aktif  => terbukti >= 12   (197.0 dtk, total 248)
+  TIDAK ADA jalur <= 12 aktif  => terbukti >= 13   (738.6 dtk, total 986)
+  (dihentikan manual saat mencoba B=14 diff / B=13 lin)
+HASIL: jalur diferensial 3 ronde >= 14 S-box aktif, jalur linear 3 ronde >= 13 S-box aktif (terbukti).
+Batas atas dari analyze.py: 30 (diff) dan 25 (lin). Minimum eksak ada di antaranya.
+
+Konsekuensi (jalur tunggal, asumsi Markov, tanpa efek clustering/hull):
+  24 ronde = 8 jendela 3 ronde berurutan => >= 8 x 14 = 112 S-box aktif (diff), >= 8 x 13 = 104 (lin)
+  tiap S-box: prob diferensial <= 2^-2, |korelasi| <= 2^-1
+  => jalur diferensial 24 ronde terbaik: prob <= 2^-224 ; jalur linear 24 ronde terbaik: |korelasi| <= 2^-104
+  (sebelumnya, dari batas 2 ronde saja: 12 x 6 = 72 => 2^-144 dan 2^-72)
+
+=================================================================================================
+HASIL SEBELUMNYA (versi Go pertama; mesin: Xeon 2.8 GHz, 1 core). Permutasi tidak berubah, jadi
+semua hasil analisis di bawah tetap berlaku.
+=================================================================================================
+
+######## go test -v (ringkas)
+--- PASS: TestSubMatchesTable (0.00s)
+--- PASS: TestLinInverse (0.00s)
+--- PASS: TestPermuteInverse (0.00s)
+--- PASS: TestPermKAT (0.00s)
+--- PASS: TestRCDerivation (0.00s)
+--- PASS: TestHashKAT (0.00s)
+--- PASS: TestHashStreaming (0.01s)
+--- PASS: TestAEADKAT (0.00s)
+--- PASS: TestAEADRoundTripAndTamper (0.04s)
+--- PASS: TestAEADInPlaceAndAppend (0.00s)
+--- PASS: TestSigRoundTripAndExhaustion (0.10s)
+--- PASS: TestSigTamperAndWrongKey (0.27s)
+--- PASS: TestSigDeterministicKeygenAndMarshal (0.09s)
+--- PASS: FuzzSealOpen (0.00s)
+ok  	nol	0.520s
+
+######## benchmark
+BenchmarkPermute24   	 2154960	       551.3 ns/op	 116.09 MB/s
+BenchmarkHash1K      	   32838	     36540 ns/op	  28.02 MB/s
+BenchmarkSeal1K      	   29330	     37341 ns/op	  27.42 MB/s
+BenchmarkSigKeygenH6 	       4	 284022856 ns/op
+BenchmarkSigSign     	     256	   4425827 ns/op
+BenchmarkSigVerify   	     619	   1937990 ns/op
+
+######## nolanalyze all (-n 4096 -d 26 -nb 20 -t 20)
+
+== bobot minimum L(x) menurut bobot x (enumerasi lengkap; rotasi menjamin satu bit boleh di posisi 0) ==
+ operator  lane | min bobot L(x) untuk bobot x = 1, 2, 3, 4
+   L        0   |   5   8   9   8
+   L        1   |   5   8   9   8
+   L        2   |   5   8   9   8
+   L        3   |   5   8   9   8
+   L^T      0   |   5   8   9   8
+   L^T      1   |   5   8   9   8
+   L^T      2   |   5   8   9   8
+   L^T      3   |   5   8   9   8
+minimum keseluruhan untuk bobot x <= 4: 5
+=> TERBUKTI (enumerasi di atas + argumen kasus): setiap jalur diferensial maupun linear 2 ronde punya >= 6 S-box aktif.
+   Kasus A: ronde pertama punya >= 5 kolom aktif => total >= 5 + 1.
+   Kasus B: <= 4 kolom aktif => tiap lane berbobot <= 4, dan citra lane yang tidak nol berbobot >= 5,
+            jadi ronde berikutnya punya >= 5 kolom aktif (bit satu lane selalu di kolom berbeda) => total >= 1 + 5.
+   Untuk jalur linear argumennya sama dengan arah dibalik (topeng merambat lewat L^T).
+   (sama dengan hasil SAT di analyze.py: minimum 2 ronde = 6, dan jalur dengan 6 memang ada)
+
+== avalanche (512 bit masukan x 512 bit keluaran, 4096 sampel tiap pasangan) ==
+ ronde | rata2 flip |  min  |  max  | max|z| | #|z|>5 | tiap bit mempengaruhi tiap bit
+     1 |   0.0250   | 0.000 | 1.000 |  64.0 | 257024 | belum
+     2 |   0.2003   | 0.000 | 0.775 |  64.0 | 243889 | belum
+     3 |   0.4893   | 0.079 | 0.673 |  53.9 |  25792 | ya
+     4 |   0.5000   | 0.464 | 0.535 |   4.6 |      0 | ya
+     5 |   0.5000   | 0.464 | 0.536 |   4.7 |      0 | ya
+     6 |   0.5000   | 0.460 | 0.537 |   5.1 |      1 | ya
+     7 |   0.5000   | 0.463 | 0.536 |   4.8 |      0 | ya
+     8 |   0.5000   | 0.465 | 0.536 |   4.6 |      0 | ya
+    10 |   0.5000   | 0.464 | 0.533 |   4.7 |      0 | ya
+    12 |   0.5000   | 0.464 | 0.543 |   5.5 |      1 | ya
+    16 |   0.5000   | 0.464 | 0.535 |   4.6 |      0 | ya
+    24 |   0.5000   | 0.463 | 0.540 |   5.1 |      1 | ya
+  (acak ideal: rata2 0.5; max|z| sekitar 4.7; #|z|>5 sekitar 0)
+
+== tes kubus: XOR keluaran atas 2^26 masukan (0 = distinguisher, ~256 = acak; dari 512 bit) ==
+ kubus                   r=1   r=2   r=3   r=4   r=5   r=6   r=7   r=8   
+ acak #1                 0     0     0     0     247   235   256   262     [19 dtk]
+ acak #2                 0     0     0     0     256   257   257   232     [19 dtk]
+ lane0 kolom 0..25       0     0     0     0     241   248   245   275     [24 dtk]
+ 26 bit pertama tiap kolom0     0     0     0     260   258   257   250     [21 dtk]
+
+== bias keluaran untuk input terstruktur (counter 20 bit di lane 0, sisanya nol) ==
+ ronde | max|z| frekuensi bit-1 | #bit dengan |z|>4.5 (dari 512)
+     1 |   1024.0             | 293
+     2 |    512.0             | 11
+     3 |      5.3             | 2
+     4 |      3.5             | 0
+     5 |      3.8             | 0
+     6 |      2.9             | 0
+     7 |      3.7             | 0
+     8 |      3.2             | 0
+    10 |      3.6             | 0
+    12 |      2.7             | 0
+    16 |      2.8             | 0
+    24 |      3.1             | 0
+
+== tabrakan hash terpotong 32 bit ==
+20 percobaan: rata2 79837 hash sampai tabrakan pertama; harapan acak 82137 (simpangan rata2 sekitar 9599) => selisih -0.2 simpangan
+
+== keystream AEAD (plaintext nol, nonce counter) ==
+4194304 byte: frekuensi bit-1 = 0.50005 (harapan 0.5 +- 0.00009), chi-kuadrat byte = 274 (harapan 255 +- 23)
+
+selesai dalam 112 dtk

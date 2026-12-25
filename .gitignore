@@ -1,0 +1,33 @@
+# biner hasil build
+/xueue
+/xueue.exe
+/cmd/xueue/xueue
+/cmd/xueueanalyze/xueueanalyze
+*.test
+*.out
+*.prof
+
+# korpus fuzz lokal (dibuat otomatis oleh go test -fuzz)
+testdata/fuzz/
+
+# Python
+__pycache__/
+*.pyc
+
+# KUNCI dan file pribadi: jangan pernah di-push
+*.xsk
+*.lock
+*.state
+/k.bin
+/key.bin
+*.xue
+*.xue2
+*.xpw
+*.xrc
+*.xrc2
+*.xuesig
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store

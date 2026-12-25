@@ -1,0 +1,78 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ['1.24', 'stable']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '${{ matrix.go }}' }
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: go test -run xxx -fuzz FuzzSealOpen -fuzztime 20s .
+      - run: go test -run xxx -fuzz '^FuzzDecryptStream$' -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzLegacyNOL2 -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzParseAndVerify -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzAE2 -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzSecureOpen -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzOpenFormats -fuzztime 20s .
+      - run: go test -run xxx -fuzz FuzzChannelServerHandshake -fuzztime 20s .
+  runtime-secret:
+    # build dengan penghapusan memori runtime/secret; pindai memori proses anak, gagal bila ada sisa kunci
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: GOEXPERIMENT=runtimesecret go vet ./...
+      - run: GOEXPERIMENT=runtimesecret go test -count=1 ./...
+      - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=1 GOEXPERIMENT=runtimesecret go test -count=1 -run TestMemScan -v .
+      - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=1 XUEUE_MEMSCAN_MODES=xue1 go test -count=1 -run TestMemScan -v .
+      - run: GOEXPERIMENT=runtimesecret go build -o xueue ./cmd/xueue && ./xueue doctor
+  windows-macos:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go test -count=1 ./...
+  big-endian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - run: XUEUE_EXEC=qemu-s390x GOARCH=s390x go test -exec qemu-s390x -count=1 ./...
+  generated-code-in-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: pip install cryptography
+      - run: python3 tools/gen_go.py && gofmt -w perm_gen.go kat_test.go kat3_test.go kat_secure_test.go kat_channel_test.go
+      - run: git diff --exit-code
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [linux/amd64, linux/arm64, linux/386, linux/arm, windows/amd64, darwin/arm64, freebsd/amd64, linux/s390x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: |
+          T="${{ matrix.target }}"
+          GOOS="${T%/*}" GOARCH="${T#*/}" go build ./...
