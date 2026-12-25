@@ -8,9 +8,9 @@ jobs:
       matrix:
         go: ['1.24', 'stable']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: '${{ matrix.go }}' }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '${{ matrix.go }}', cache: false }
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -count=1 ./...
@@ -31,9 +31,9 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: GOEXPERIMENT=runtimesecret go vet ./...
       - run: GOEXPERIMENT=runtimesecret go test -count=1 ./...
       # ketat (gagal bila ada sisa kunci) hanya di amd64, tempat hasil 0 sudah terukur; arm64: laporan saja
@@ -44,9 +44,9 @@ jobs:
     # arsip NOL di nol/ adalah modul terpisah; pastikan tetap bisa dibangun dan diuji
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: cd nol && go vet ./... && go test -count=1 ./...
   windows-macos:
     strategy:
@@ -55,24 +55,24 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: go test -count=1 ./...
   big-endian:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: sudo apt-get update && sudo apt-get install -y qemu-user
       - run: XUEUE_EXEC=qemu-s390x GOARCH=s390x go test -exec qemu-s390x -count=1 ./...
   generated-code-in-sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: pip install cryptography
       - run: python3 tools/gen_go.py && gofmt -w perm_gen.go kat_test.go kat3_test.go kat_secure_test.go kat_channel_test.go
       - run: git diff --exit-code
@@ -83,9 +83,9 @@ jobs:
       matrix:
         target: [linux/amd64, linux/arm64, linux/386, linux/arm, windows/amd64, darwin/arm64, freebsd/amd64, linux/s390x]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
       - run: |
           T="${{ matrix.target }}"
           GOOS="${T%/*}" GOARCH="${T#*/}" go build ./...

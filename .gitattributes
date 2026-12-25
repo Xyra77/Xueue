@@ -1,0 +1,9 @@
+# Semua file teks memakai LF di semua OS. Tanpa ini, runner Windows (core.autocrlf=true) mengubah
+# akhir baris menjadi CRLF saat checkout, dan data uji yang dibandingkan byte demi byte ikut berubah.
+* text=auto eol=lf
+
+# Data uji, kunci, file terenkripsi, dan gambar: byte persis, jangan pernah dikonversi.
+testdata/** binary
+*.enc binary
+*.bin binary
+*.png binary

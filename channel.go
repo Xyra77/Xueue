@@ -164,6 +164,7 @@ type chTransport struct {
 	c          net.Conn
 	send, recv *chanDir
 	done       chan struct{}
+	readDone   chan struct{} // ditutup saat readLoop selesai
 	once       sync.Once
 	pingDue    bool // dijaga Channel.mu
 }
@@ -279,7 +280,7 @@ func (s *Channel) attach(c net.Conn, send, recv *chanDir, peerRecv uint64, first
 		s.resumes++
 	}
 	c.SetDeadline(time.Time{})
-	t := &chTransport{c: c, send: send, recv: recv, done: make(chan struct{})}
+	t := &chTransport{c: c, send: send, recv: recv, done: make(chan struct{}), readDone: make(chan struct{})}
 	s.tr = t
 	s.remote = c.RemoteAddr()
 	s.lastSend = time.Now()
@@ -311,7 +312,7 @@ func (s *Channel) breakTransport(t *chTransport) {
 	s.tr = nil
 	s.cond.Broadcast()
 	t.close()
-	if s.closed || s.peerBye || s.err != nil {
+	if s.closed || s.peerBye || s.err != nil || s.byeFlushed {
 		s.mu.Unlock()
 		return
 	}
@@ -453,6 +454,7 @@ func (s *Channel) writeLoop(t *chTransport) {
 }
 
 func (s *Channel) readLoop(t *chTransport) {
+	defer close(t.readDone)
 	defer t.recv.wipe()
 	br := bufio.NewReaderSize(t.c, 64<<10)
 	buf := make([]byte, chMaxRecord)
@@ -664,6 +666,20 @@ func (s *Channel) Close() error {
 		for !s.byeFlushed && s.tr != nil && time.Now().Before(stop) {
 			s.mu.Unlock()
 			time.Sleep(5 * time.Millisecond)
+			s.mu.Lock()
+		}
+		// Penutupan TCP yang sopan: kirim FIN (half-close), lalu tunggu pihak lain menutup setelah membaca BYE.
+		// Menutup soket langsung saat masih ada data belum terbaca membuat OS mengirim RST (terutama Windows),
+		// dan RST bisa membuang BYE yang belum sempat dibaca pihak lain.
+		if t := s.tr; t != nil && s.byeFlushed {
+			s.mu.Unlock()
+			if hc, ok := t.c.(interface{ CloseWrite() error }); ok {
+				hc.CloseWrite()
+			}
+			select {
+			case <-t.readDone:
+			case <-time.After(time.Second):
+			}
 			s.mu.Lock()
 		}
 	}
