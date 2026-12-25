@@ -395,13 +395,24 @@ func (p *chProxy) s2cRecords(i int, b proxyBehav, u, c net.Conn) {
 	}
 }
 
-// dialVia: dial lewat proxy, bergantian dari alamat lokal 127.0.0.1 dan 127.0.0.2 ("pindah IP").
+// loopbackIPs: alamat loopback yang bisa dipakai sebagai alamat lokal. Linux dan Windows menerima seluruh
+// 127.0.0.0/8; macOS hanya 127.0.0.1 (tanpa alias), jadi di sana uji "pindah IP" memakai satu alamat saja.
+var loopbackIPs = sync.OnceValue(func() []string {
+	ips := []string{"127.0.0.1"}
+	for _, ip := range []string{"127.0.0.2", "127.0.0.3"} {
+		if l, err := net.Listen("tcp", ip+":0"); err == nil {
+			l.Close()
+			ips = append(ips, ip)
+		}
+	}
+	return ips
+})
+
+// dialVia: dial lewat proxy, bergantian dari alamat lokal yang tersedia ("pindah IP").
 func dialVia(p *chProxy, alt *atomic.Int32) func() (net.Conn, error) {
 	return func() (net.Conn, error) {
-		ip := "127.0.0.1"
-		if alt.Add(1)%2 == 0 {
-			ip = "127.0.0.2"
-		}
+		ips := loopbackIPs()
+		ip := ips[int(alt.Add(1))%len(ips)]
 		d := net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}
 		return d.Dial("tcp", p.addr())
 	}
@@ -444,7 +455,8 @@ func TestChannelIPChange(t *testing.T) {
 	var last net.Conn
 	var n atomic.Int32
 	dial := func() (net.Conn, error) {
-		ip := []string{"127.0.0.1", "127.0.0.2", "127.0.0.3"}[n.Add(1)%3]
+		ips := loopbackIPs()
+		ip := ips[int(n.Add(1))%len(ips)]
 		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}
 		c, err := d.Dial("tcp", e.adr)
 		mu.Lock()
@@ -479,8 +491,11 @@ func TestChannelIPChange(t *testing.T) {
 	if err != nil || string(got)+string(rest) != "pesan A pesan B pesan C " {
 		t.Fatalf("%q %v", string(got)+string(rest), err)
 	}
-	if c.Resumes() != 3 || seen[0][:9] == seen[1][:9] {
+	if c.Resumes() != 3 {
 		t.Fatalf("resume %d, alamat %v", c.Resumes(), seen)
+	}
+	if len(loopbackIPs()) > 1 && seen[0][:9] == seen[1][:9] {
+		t.Fatalf("alamat klien tidak berganti: %v", seen)
 	}
 	t.Logf("satu sesi, klien terlihat di server dari %v", seen)
 	closeBoth(t, c, s)
