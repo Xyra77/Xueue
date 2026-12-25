@@ -20,12 +20,14 @@ import (
 	"crypto/ecdh"
 	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha3"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,6 +43,8 @@ var (
 	// ErrHandshakeRejected: server menutup koneksi saat handshake. Dari sisi klien penyebabnya tidak bisa dibedakan
 	// (sengaja, supaya server tidak membocorkan apa pun): kunci publik server tidak cocok dengan kunci privatnya,
 	// kunci klien tidak terdaftar, level, atau server penuh.
+	// ErrSessionEvicted: sesi terputus digusur server karena penuh dan ada klien baru.
+	ErrSessionEvicted    = errors.New("xueue: sesi digusur server (server penuh saat sesi ini terputus)")
 	ErrHandshakeRejected = errors.New("xueue: server menolak handshake (kunci server tidak cocok, kunci klien tidak terdaftar, atau server penuh)")
 	// ErrCloseTimeout: Close tidak mendapat konfirmasi bahwa semua data sudah diterima pihak lain.
 	ErrCloseTimeout = errors.New("xueue: pihak lain tidak mengonfirmasi data terakhir sebelum batas waktu")
@@ -66,6 +70,9 @@ type ChannelConfig struct {
 	HandshakeTimeout time.Duration // default 10 detik
 	CloseTimeout     time.Duration // Close menunggu konfirmasi data terakhir (default 30 detik)
 	MaxSessions      int           // server: batas sesi bersamaan (default 256)
+	MaxHandshakes    int           // server: batas handshake bersamaan sebelum autentikasi (default 512)
+	MaxHandshakesIP  int           // server: batas handshake bersamaan per alamat IP (default 32)
+	MemoryBudget     int           // server: anggaran buffer terima semua sesi, byte (default 256 MiB)
 }
 
 const (
@@ -97,6 +104,15 @@ func (c *ChannelConfig) defaults() ChannelConfig {
 	}
 	if d.MaxSessions <= 0 {
 		d.MaxSessions = 256
+	}
+	if d.MaxHandshakes <= 0 {
+		d.MaxHandshakes = 512
+	}
+	if d.MaxHandshakesIP <= 0 {
+		d.MaxHandshakesIP = 32
+	}
+	if d.MemoryBudget <= 0 {
+		d.MemoryBudget = 256 << 20
 	}
 	return d
 }
@@ -149,9 +165,40 @@ func takeN(b *[]byte, n int) ([]byte, bool) {
 
 // ---------------------------------------------------------------- sesi
 
-type rsKeys struct{ x, s *lockedKey }
+// rsKeys: rahasia resume. used mencatat kunci efemeral klien (eC) yang sudah pernah membuka r1 di
+// bawah rahasia ini, supaya r1 lama tidak bisa diputar ulang selama rahasianya belum diputar
+// (celah rantai A: buang m3 resume lalu putar ulang r1 => versi tertunda klien tertimpa).
+type rsKeys struct {
+	x, s *lockedKey
+	used map[[32]byte]struct{}
+	tk   [16]byte // tiket resume: pengenal terbuka di r1, berganti setiap rahasia diputar (celah H)
+}
 
-func newRS(k keyPair) *rsKeys { return &rsKeys{newLockedKey(k.x), newLockedKey(k.s)} }
+const rsMaxUsed = 64 // klien sah hanya membuat r1 baru per percobaan sambung ulang
+
+// newRS menyimpan rahasia resume dan menurunkan tiketnya. Tiket = SHA3-256("XCH1/ticket" || rs_x || rs_s)[:16]:
+// hanya pemegang rahasia yang tahu, dan karena rahasia diputar tiap resume, pengamat melihat nilai baru setiap kali
+// klien tersambung ulang (dulu ID sesi yang sama dikirim terbuka sehingga klien bisa dilacak lintas IP).
+func newRS(k keyPair) *rsKeys {
+	h := sha3.Sum256(cat([]byte("XCH1/ticket"), k.x, k.s)) // sebelum newLockedKey: ia menghapus sumbernya
+	r := &rsKeys{x: newLockedKey(k.x), s: newLockedKey(k.s)}
+	copy(r.tk[:], h[:16])
+	return r
+}
+
+// markUsed mengembalikan false bila eC sudah pernah dipakai (replay) atau batas tercapai.
+func (r *rsKeys) markUsed(eC []byte) bool {
+	var k [32]byte
+	copy(k[:], eC)
+	if _, ok := r.used[k]; ok || len(r.used) >= rsMaxUsed {
+		return false
+	}
+	if r.used == nil {
+		r.used = make(map[[32]byte]struct{})
+	}
+	r.used[k] = struct{}{}
+	return true
+}
 
 func (r *rsKeys) free() {
 	if r != nil {
@@ -190,6 +237,8 @@ type Channel struct {
 	peerKey  *RecipientPublicKey
 	dial     func() (net.Conn, error)
 	lis      *ChannelListener
+	rbufCap  int          // batas data diterima yang belum dibaca (server: dari MemoryBudget)
+	detached atomic.Int64 // server: waktu transport terakhir putus (UnixNano), 0 = tersambung
 
 	hsMu          sync.Mutex // satu resume pada satu waktu
 	rsCur, rsPend *rsKeys
@@ -221,6 +270,7 @@ func newChannel(cfg ChannelConfig, client bool, sid []byte, level int, flags byt
 	s := &Channel{cfg: cfg, isClient: client, level: level, flags: flags, pad: cfg.Pad || level == 6, rsCur: newRS(rs)}
 	copy(s.sid[:], sid)
 	s.cond = sync.NewCond(&s.mu)
+	s.rbufCap = chMaxRbuf
 	return s
 }
 
@@ -282,6 +332,7 @@ func (s *Channel) attach(c net.Conn, send, recv *chanDir, peerRecv uint64, first
 	c.SetDeadline(time.Time{})
 	t := &chTransport{c: c, send: send, recv: recv, done: make(chan struct{}), readDone: make(chan struct{})}
 	s.tr = t
+	s.detached.Store(0)
 	s.remote = c.RemoteAddr()
 	s.lastSend = time.Now()
 	s.cond.Broadcast()
@@ -310,6 +361,7 @@ func (s *Channel) breakTransport(t *chTransport) {
 		return
 	}
 	s.tr = nil
+	s.detached.Store(time.Now().UnixNano())
 	s.cond.Broadcast()
 	t.close()
 	if s.closed || s.peerBye || s.err != nil || s.byeFlushed {
@@ -508,7 +560,7 @@ func (s *Channel) handleLocked(t *chTransport, typ byte, body []byte) error {
 		if s.peerFin {
 			return errChProtocol
 		}
-		for len(s.rbuf) >= chMaxRbuf && s.tr == t && s.err == nil && !s.closing {
+		for len(s.rbuf) >= s.rbufCap && s.tr == t && s.err == nil && !s.closing {
 			s.cond.Wait()
 		}
 		if s.tr != t {
@@ -890,7 +942,7 @@ func (s *Channel) clientResume(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	r1h := cat(chHeader(chTRes1, byte(s.level), s.flags), s.sid[:], eC.PublicKey().Bytes())
+	r1h := cat(chHeader(chTRes1, byte(s.level), s.flags), s.rsCur.tk[:], eC.PublicKey().Bytes())
 	h := newHS(cat([]byte("XCH1/resume"), s.sid[:]))
 	defer h.wipe()
 	h.mixPair(s.rsCur.x.b, s.rsCur.s.b)
@@ -947,6 +999,11 @@ type ChannelListener struct {
 	allowed  [][]byte
 	mu       sync.Mutex
 	sessions map[[16]byte]*Channel
+	tickets  map[[16]byte]*Channel // tiket resume (saat ini dan tertunda) -> sesi (dijaga mu)
+	pending  int                   // slot sesi yang sedang dipesan handshake penuh (dijaga mu)
+	hsSem    chan struct{}         // batas handshake bersamaan sebelum autentikasi
+	hsPerIP  map[string]int        // handshake yang sedang berjalan per IP (dijaga mu)
+	evicted  int                   // jumlah sesi terputus yang digusur karena server penuh (dijaga mu)
 	accept   chan *Channel
 	done     chan struct{}
 	once     sync.Once
@@ -961,7 +1018,7 @@ func ListenChannel(l net.Listener, cfg *ChannelConfig) (*ChannelListener, error)
 	if c.MinLevel < 0 || c.MinLevel > 6 {
 		return nil, errors.New("xueue: level harus 1..6")
 	}
-	cl := &ChannelListener{l: l, cfg: c, sessions: map[[16]byte]*Channel{}, accept: make(chan *Channel, 16), done: make(chan struct{})}
+	cl := &ChannelListener{l: l, cfg: c, sessions: map[[16]byte]*Channel{}, accept: make(chan *Channel, 16), hsSem: make(chan struct{}, c.MaxHandshakes), hsPerIP: map[string]int{}, tickets: map[[16]byte]*Channel{}, done: make(chan struct{})}
 	if c.AllowedClients != nil {
 		cl.allowed = [][]byte{}
 		for _, p := range c.AllowedClients {
@@ -991,11 +1048,62 @@ func (cl *ChannelListener) Close() error {
 	return cl.l.Close()
 }
 
+// oldestDetachedLocked: sesi terputus paling lama, atau nil. Dipanggil dengan cl.mu terkunci.
+func (cl *ChannelListener) oldestDetachedLocked() *Channel {
+	var best *Channel
+	var bt int64
+	for _, s := range cl.sessions {
+		if d := s.detached.Load(); d != 0 && (best == nil || d < bt) {
+			best, bt = s, d
+		}
+	}
+	return best
+}
+
+// rbufCap membagi MemoryBudget rata ke MaxSessions (min 256 KiB, maks 4 MiB per sesi).
+func (cl *ChannelListener) rbufCap() int {
+	n := cl.cfg.MemoryBudget / cl.cfg.MaxSessions
+	return max(256<<10, min(chMaxRbuf, n))
+}
+
+// Evicted: jumlah sesi terputus yang digusur karena server penuh.
+func (cl *ChannelListener) Evicted() int {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cl.evicted
+}
+
+func hostOf(a net.Addr) string {
+	if t, ok := a.(*net.TCPAddr); ok {
+		return t.IP.String()
+	}
+	h, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return h
+}
+
 func (cl *ChannelListener) remove(s *Channel) {
 	cl.mu.Lock()
 	if cl.sessions[s.sid] == s {
 		delete(cl.sessions, s.sid)
 	}
+	for tk, o := range cl.tickets {
+		if o == s {
+			delete(cl.tickets, tk)
+		}
+	}
+	cl.mu.Unlock()
+}
+
+// dropTicket melepas tiket milik rahasia resume r (nil diabaikan).
+func (cl *ChannelListener) dropTicket(r *rsKeys) {
+	if r == nil {
+		return
+	}
+	cl.mu.Lock()
+	delete(cl.tickets, r.tk)
 	cl.mu.Unlock()
 }
 
@@ -1014,7 +1122,34 @@ func (cl *ChannelListener) acceptLoop() {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		go cl.handshake(c)
+		ip := hostOf(c.RemoteAddr())
+		cl.mu.Lock()
+		perIP := cl.hsPerIP[ip] < cl.cfg.MaxHandshakesIP
+		if perIP {
+			cl.hsPerIP[ip]++
+		}
+		cl.mu.Unlock()
+		if !perIP {
+			c.Close() // satu alamat membuka terlalu banyak handshake setengah jalan
+			continue
+		}
+		done := func() {
+			cl.mu.Lock()
+			if cl.hsPerIP[ip]--; cl.hsPerIP[ip] <= 0 {
+				delete(cl.hsPerIP, ip)
+			}
+			cl.mu.Unlock()
+		}
+		select {
+		case cl.hsSem <- struct{}{}:
+			go func() {
+				defer func() { <-cl.hsSem; done() }()
+				cl.handshake(c)
+			}()
+		default:
+			done()
+			c.Close() // terlalu banyak handshake setengah jalan: tolak murah, jangan menumpuk goroutine
+		}
 	}
 }
 
@@ -1098,12 +1233,37 @@ func (cl *ChannelListener) serverFull(conn net.Conn, m1 []byte) error {
 	if lvl < c.MinLevel {
 		lvl = c.MinLevel
 	}
+	// pesan slot secara atomik sekarang dan lepaskan setelah sesi tercatat atau gagal: cek lalu catat
+	// terpisah (sebelumnya) membiarkan banyak handshake yang menahan m3 lolos bersamaan (celah rantai B)
 	cl.mu.Lock()
-	full := len(cl.sessions) >= c.MaxSessions
+	full := len(cl.sessions)+cl.pending >= c.MaxSessions
+	var victim *Channel
+	if full {
+		// penuh: gusur sesi yang paling lama terputus (menunggu resume), bukan menolak klien baru
+		if victim = cl.oldestDetachedLocked(); victim != nil {
+			delete(cl.sessions, victim.sid)
+			cl.evicted++
+			full = false
+		}
+	}
+	if !full {
+		cl.pending++
+	}
 	cl.mu.Unlock()
+	if victim != nil {
+		victim.fail(ErrSessionEvicted)
+	}
 	if full {
 		return errChHandshake
 	}
+	reserved := true
+	defer func() {
+		if reserved {
+			cl.mu.Lock()
+			cl.pending--
+			cl.mu.Unlock()
+		}
+	}()
 	eS, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -1151,10 +1311,14 @@ func (cl *ChannelListener) serverFull(conn net.Conn, m1 []byte) error {
 		return errChHandshake
 	}
 	s := newChannel(cl.cfg, false, sid, lvl, flags, rs)
+	s.rbufCap = cl.rbufCap()
 	s.peerKey = peer
 	s.lis = cl
 	cl.mu.Lock()
 	cl.sessions[s.sid] = s
+	cl.tickets[s.rsCur.tk] = s
+	cl.pending--
+	reserved = false
 	cl.mu.Unlock()
 	if err := s.attach(conn, newChanDir(s2c, lvl, s.pad), newChanDir(c2s, lvl, false), 0, true); err != nil {
 		return err
@@ -1171,15 +1335,15 @@ func (cl *ChannelListener) serverResume(conn net.Conn, r1 []byte) error {
 	if len(r1) < chHdrLen+48 {
 		return errChHandshake
 	}
-	var sid [16]byte
-	copy(sid[:], r1[chHdrLen:chHdrLen+16])
+	var tk [16]byte
+	copy(tk[:], r1[chHdrLen:chHdrLen+16])
 	select {
 	case <-cl.done:
 		return net.ErrClosed
 	default:
 	}
 	cl.mu.Lock()
-	s := cl.sessions[sid]
+	s := cl.tickets[tk]
 	cl.mu.Unlock()
 	if s == nil || int(r1[6]) != s.level || r1[7] != s.flags {
 		return errChHandshake
@@ -1199,10 +1363,14 @@ func (cl *ChannelListener) serverResume(conn net.Conn, r1 []byte) error {
 		if cand == nil {
 			continue
 		}
-		hh := newHS(cat([]byte("XCH1/resume"), sid[:]))
+		hh := newHS(cat([]byte("XCH1/resume"), s.sid[:]))
 		hh.mixPair(cand.x.b, cand.s.b)
 		hh.absorb(r1h)
 		if p, err := hh.open("r1", rest); err == nil && len(p) == 8 {
+			if !cand.markUsed(r1h[chHdrLen+16:]) {
+				hh.wipe()
+				return errChHandshake // r1 sah tapi sudah pernah dipakai: replay
+			}
 			h, p1, usedPending = hh, p, i == 1
 			break
 		}
@@ -1213,6 +1381,7 @@ func (cl *ChannelListener) serverResume(conn net.Conn, r1 []byte) error {
 	}
 	defer h.wipe()
 	if usedPending {
+		cl.dropTicket(s.rsCur)
 		s.rsCur.free()
 		s.rsCur, s.rsPend = s.rsPend, nil
 	}
@@ -1237,8 +1406,14 @@ func (cl *ChannelListener) serverResume(conn net.Conn, r1 []byte) error {
 	binary.BigEndian.PutUint64(u[:], recvd)
 	c2 := h.seal("r2", u[:])
 	c2s, s2c, rs, m3want := h.finish()
+	cl.dropTicket(s.rsPend)
 	s.rsPend.free()
 	s.rsPend = newRS(rs)
+	cl.mu.Lock()
+	if cl.sessions[s.sid] == s {
+		cl.tickets[s.rsPend.tk] = s
+	}
+	cl.mu.Unlock()
 	if err := writeMsg(conn, r2h, c2); err != nil {
 		c2s.wipe()
 		s2c.wipe()
@@ -1252,6 +1427,7 @@ func (cl *ChannelListener) serverResume(conn net.Conn, r1 []byte) error {
 		s.breakTransport(nil)
 		return errChHandshake
 	}
+	cl.dropTicket(s.rsCur)
 	s.rsCur.free()
 	s.rsCur, s.rsPend = s.rsPend, nil
 	return s.attach(conn, newChanDir(s2c, s.level, s.pad), newChanDir(c2s, s.level, false), clientRecv, false)

@@ -496,3 +496,88 @@ func TestCLIServeConnect(t *testing.T) {
 		t.Fatalf("server menerima %d dari %d byte", srvOut.Len(), len(cliData))
 	}
 }
+
+func TestCLIStd(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("data XUE3 "), 40000)
+	os.WriteFile(filepath.Join(dir, "in"), data, 0o600)
+	os.WriteFile(filepath.Join(dir, "pw"), []byte("sandi\n"), 0o600)
+	if r := run(t, dir, nil, "keygen", "-o", "k"); r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	if r := run(t, dir, nil, "pk-keygen", "-priv", "a.xsk", "-pub", "a.xpk"); r.code != 0 {
+		t.Fatal(r.stderr)
+	}
+	cases := [][2][]string{
+		{{"enc", "-std", "-k", "k", "-ad", "x", "in", "o1"}, {"dec", "-k", "k", "-ad", "x", "o1", "p1"}},
+		{{"enc", "-std", "-xue", "-pad", "-p", "-pass-file", "pw", "-argon-mem", "8", "in", "o2"}, {"dec", "-pass-file", "pw", "o2", "p2"}},
+		{{"enc", "-std", "-level", "6", "-to", "a.xpk", "in", "o3"}, {"dec", "-sk", "a.xsk", "o3", "p3"}},
+	}
+	for i, c := range cases {
+		if r := run(t, dir, nil, c[0]...); r.code != 0 {
+			t.Fatalf("enc %d: %s", i, r.stderr)
+		}
+		if r := run(t, dir, nil, c[1]...); r.code != 0 {
+			t.Fatalf("dec %d: %s", i, r.stderr)
+		}
+		got, _ := os.ReadFile(filepath.Join(dir, c[1][len(c[1])-1]))
+		if !bytes.Equal(got, data) {
+			t.Fatalf("kasus %d: isi berbeda", i)
+		}
+	}
+	if r := run(t, dir, nil, "dec", "-k", "k", "o1", "salah"); r.code == 0 {
+		t.Fatal("AD hilang tetapi dekripsi berhasil")
+	}
+}
+
+func TestCLIRareFormats(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte("isi rahasia "), 30000)
+	decoy := bytes.Repeat([]byte("daftar belanja "), 25000)
+	os.WriteFile(filepath.Join(dir, "in"), data, 0o600)
+	os.WriteFile(filepath.Join(dir, "decoy"), decoy, 0o600)
+	os.WriteFile(filepath.Join(dir, "pw1"), []byte("sandi-asli\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "pw2"), []byte("sandi-umpan\n"), 0o600)
+	for _, n := range []string{"a", "b", "c", "z"} {
+		if r := run(t, dir, nil, "pk-keygen", "-priv", n+".xsk", "-pub", n+".xpk"); r.code != 0 {
+			t.Fatal(r.stderr)
+		}
+	}
+	check := func(name string, want []byte) {
+		t.Helper()
+		got, _ := os.ReadFile(filepath.Join(dir, name))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: isi berbeda", name)
+		}
+	}
+	mustOK := func(args ...string) {
+		t.Helper()
+		if r := run(t, dir, nil, args...); r.code != 0 {
+			t.Fatalf("%v: %s", args, r.stderr)
+		}
+	}
+	// XTH1: 2 dari 3; c menggabungkan bagian a dengan bagiannya sendiri
+	mustOK("enc", "-threshold", "2", "-to", "a.xpk", "-to", "b.xpk", "-to", "c.xpk", "in", "f.xth")
+	if r := run(t, dir, nil, "dec", "-sk", "c.xsk", "f.xth", "x1"); r.code == 0 {
+		t.Fatal("satu pemegang membuka file ambang 2")
+	}
+	mustOK("share", "-sk", "a.xsk", "-to", "c.xpk", "f.xth", "a.xsh")
+	if r := run(t, dir, nil, "dec", "-sk", "z.xsk", "-share", "a.xsh", "f.xth", "x2"); r.code == 0 {
+		t.Fatal("bagian terbaca oleh bukan penggabung")
+	}
+	mustOK("dec", "-sk", "c.xsk", "-share", "a.xsh", "f.xth", "p1")
+	check("p1", data)
+	// XTL1
+	mustOK("enc", "-lock-t", "30000", "in", "f.xtl")
+	mustOK("dec", "-state", "st", "f.xtl", "p2")
+	check("p2", data)
+	// XDN1: dua isi
+	mustOK("enc", "-deniable", "-decoy", "decoy", "-pass-file", "pw1", "-decoy-pass-file", "pw2", "in", "f.dn")
+	mustOK("dec", "-deniable", "-pass-file", "pw1", "f.dn", "p3")
+	check("p3", data)
+	mustOK("dec", "-deniable", "-pass-file", "pw2", "f.dn", "p4")
+	check("p4", decoy)
+	if r := run(t, dir, nil, "dec", "f.dn", "x3"); r.code == 0 || !strings.Contains(r.stderr, "deniable") {
+		t.Fatal("XDN1 harus tidak dikenali tanpa -deniable:", r.stderr)
+	}
+}

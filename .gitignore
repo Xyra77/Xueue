@@ -35,3 +35,6 @@ __pycache__/
 # NOL (arsip)
 /nol/nol
 /nol/cmd/nol/nol
+
+# model ProVerif hasil gen.sh (sumbernya formal/*.pvl)
+formal/*.pv

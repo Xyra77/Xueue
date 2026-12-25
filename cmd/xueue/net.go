@@ -19,7 +19,7 @@ import (
 )
 
 func loadPriv(path string) *xueue.RecipientPrivateKey {
-	k, err := xueue.ParseRecipientPrivateKey(readAll(path))
+	k, err := xueue.ParseRecipientPrivateKey(readSecret(path))
 	if err != nil {
 		fatal("%s: %v", path, err)
 	}
@@ -81,12 +81,24 @@ func cmdServe(args []string) {
 	pad := fs.Bool("pad", false, "padding pada setiap record (otomatis di level 6)")
 	var allow adFlag
 	fs.Var(&allow, "allow", "hanya terima klien dengan kunci publik ini (.xpk, boleh diulang)")
+	maxSess := fs.Int("max-sessions", 256, "batas sesi bersamaan (sesi terputus tertua digusur saat penuh)")
+	perIP := fs.Int("max-handshakes-ip", 32, "batas handshake setengah jalan per alamat IP")
+	memMiB := fs.Int("memory", 256, "anggaran buffer terima semua sesi, MiB")
+	open := fs.Bool("open", false, "izinkan -forward tanpa -allow (siapa pun yang punya kunci publik server bisa masuk)")
 	fs.Parse(args)
 	if *sk == "" || fs.NArg() != 0 {
 		fatal("pakai: xueue serve -sk server.xsk [-listen :7000] [-forward host:port] [-allow klien.xpk]... [-min-level n]")
 	}
+	if *forward != "" && len(allow.parts) == 0 {
+		if !*open {
+			fatal("-forward tanpa -allow: siapa pun yang punya kunci publik server (yang memang dibagikan) bisa masuk ke %s. "+
+				"Tambahkan -allow klien.xpk, atau -open bila memang disengaja", *forward)
+		}
+		logf("PERINGATAN: -open: siapa pun yang punya kunci publik server bisa masuk ke %s", *forward)
+	}
 	key := loadPriv(*sk)
-	cfg := &xueue.ChannelConfig{ServerKey: key, MinLevel: *minLevel, Pad: *pad}
+	cfg := &xueue.ChannelConfig{ServerKey: key, MinLevel: *minLevel, Pad: *pad, MaxSessions: *maxSess,
+		MaxHandshakesIP: *perIP, MemoryBudget: *memMiB << 20}
 	for _, f := range allow.parts {
 		cfg.AllowedClients = append(cfg.AllowedClients, loadPub(f))
 	}
@@ -138,6 +150,7 @@ func cmdConnect(args []string) {
 	minLevel := fs.Int("min-level", 0, "tolak bila server memberi level di bawah ini")
 	pad := fs.Bool("pad", false, "padding pada setiap record")
 	listen := fs.String("listen", "", "tunnel lokal: setiap koneksi ke alamat ini menjadi satu sesi")
+	listenAny := fs.Bool("listen-any", false, "izinkan -listen di alamat non-loopback (tunnel terbuka untuk jaringan)")
 	fs.Parse(args)
 	if *pub == "" || fs.NArg() != 1 {
 		fatal("pakai: xueue connect -pub server.xpk [-sk klien.xsk] [-level 3] [-listen 127.0.0.1:port] host:port")
@@ -150,6 +163,13 @@ func cmdConnect(args []string) {
 		cfg.ClientKey = loadPriv(*sk)
 	}
 	addr := fs.Arg(0)
+	if *listen != "" && !isLoopbackAddr(*listen) {
+		if !*listenAny {
+			fatal("-listen %s bukan alamat loopback: siapa pun di jaringan bisa memakai tunnel ini dengan identitasmu. "+
+				"Pakai 127.0.0.1:port, atau -listen-any bila memang disengaja", *listen)
+		}
+		logf("PERINGATAN: -listen-any: tunnel %s terbuka untuk jaringan", *listen)
+	}
 	logf("sidik jari server yang diharapkan %s", cfg.ServerPub.Fingerprint())
 	if *listen == "" {
 		ch, err := xueue.DialChannel("tcp", addr, cfg)
@@ -180,4 +200,17 @@ func cmdConnect(args []string) {
 			bridge(ch, c)
 		}(c)
 	}
+}
+
+// isLoopbackAddr: true untuk localhost, 127.0.0.0/8, ::1. ":port", 0.0.0.0, dan alamat lain dianggap terbuka.
+func isLoopbackAddr(a string) bool {
+	host, _, err := net.SplitHostPort(a)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

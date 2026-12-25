@@ -26,19 +26,22 @@
   <a href="#status-keamanan">Keamanan</a> ·
   <a href="SPEC.md">Spesifikasi</a> ·
   <a href="REVIEW.md">Untuk reviewer</a> ·
+  <a href="CHALLENGE.md">Tantangan</a> ·
+  <a href="SECURITY.md">Lapor celah</a> ·
   <a href="nol/">NOL (versi lama)</a>
 </p>
 
 > [!WARNING]
 > **Eksperimental.** Permutasi dan mode Xueue belum pernah direview atau diserang pihak lain. Jangan dipakai untuk
 > melindungi data nyata. X25519, ML-KEM-768, AES-256-GCM, HKDF-SHA-512, dan PBKDF2 berasal dari pustaka standar Go;
-> sisanya rancangan sendiri. Bila tetap ingin memakainya untuk data penting, pakai XUE2 (`-secure`): lapisan
-> AES-256-GCM-nya tetap melindungi walaupun bagian rancangan sendiri ternyata lemah.
+> sisanya rancangan sendiri. **Untuk data nyata, pakai XUE3 (`xueue enc -std`)**: keamanannya sepenuhnya bersandar pada
+> AES-256-GCM, HKDF-SHA-512, Argon2id, dan ML-KEM-768, dengan XUE-AE2 hanya sebagai lapisan tambahan opsional.
 
 ## Fitur
 
 | komponen | isi |
 |---|---|
+| **XUE3 / XRC3** | **mode standar, disarankan untuk data nyata**: AES-256-GCM, HKDF-SHA-512, Argon2id (RFC 9106), X25519 + ML-KEM-768; lapisan XUE-AE2 opsional (`-std -xue`); ~1 GB/s |
 | **XUE-P** | permutasi 512 bit (4 lane x 128 bit), 24 ronde, S-box 4 bit bitsliced |
 | **XUE-H / XUE-TH** | hash sponge (digest default 48 byte) dan hash pohon paralel, keduanya `hash.Hash` |
 | **XUE-XOF / XUE-MAC** | keluaran sepanjang apa pun; MAC sponge berkunci |
@@ -50,6 +53,9 @@
 | **XRC2** | kunci publik versi keamanan tinggi, badan XUE2 |
 | **XCH1** | kanal aman di atas TCP (`xueue serve` / `connect`): handshake X25519 + ML-KEM-768 tanpa sertifikat, sesi tahan putus dan pindah IP |
 | **XUE-SIG** | tanda tangan hash-based berstatus (WOTS+ dan pohon Merkle) |
+| **XTH1** | ambang k-dari-n: file hanya terbuka bila k penerima bekerja sama (Shamir + X25519/ML-KEM-768); bagian dikirim terenkripsi ke penggabung |
+| **XTL1** | kunci-waktu: file baru bisa dibuka setelah sekian jam atau hari komputasi berurutan (puzzle RSW); tidak ada kunci yang bisa mempercepat |
+| **XDN1** | bisa disangkal: dua password membuka dua isi berbeda, seluruh file tampak acak, dan tidak bisa dibuktikan ada isi kedua |
 
 Bonus: `xueue doctor` memeriksa swap, hibernasi, enkripsi disk, core dump, dan ptrace di sistemmu; build
 `runtime/secret` menghapus semua salinan kunci dari memori (terukur 0 sisa).
@@ -58,7 +64,16 @@ Bonus: `xueue doctor` memeriksa swap, hibernasi, enkripsi disk, core dump, dan p
 
 Butuh Go 1.24 atau lebih baru.
 
-Pasang CLI langsung:
+Unduh biner siap pakai (Linux, Windows, macOS, FreeBSD) dari halaman
+[Releases](https://github.com/Xyra77/Xueue/releases). Setiap rilis menyertakan `SHA256SUMS` dan attestation
+provenance, jadi Anda bisa memastikan biner dibangun dari kode di repositori ini:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify xueue-v0.1.0-linux-amd64 -R Xyra77/Xueue
+```
+
+Atau pasang dengan Go:
 
 ```bash
 go install github.com/Xyra77/Xueue/cmd/xueue@latest
@@ -79,6 +94,12 @@ make build-secret         # disarankan di linux/amd64 dan arm64 (tanpa itu: make
 
 ```bash
 ./xueue keygen -o k.bin                                   # kunci 32 byte (menolak menimpa; -force untuk menimpa)
+./xueue enc -std -k k.bin data data.xue3                  # XUE3: mode standar, DISARANKAN untuk data nyata
+./xueue enc -std -xue -level 6 -k k.bin data data.xue3    # + lapisan XUE-AE2, pivot tiap potongan, padding
+./xueue enc -std -p data data.xue3                        # password lewat Argon2id (64 MiB, t=3, p=4)
+./xueue enc -std -to teman.xpk data data.xrc3             # kunci publik X25519 + ML-KEM-768
+./xueue dec -k k.bin data.xue3 data                       # semua format dikenali otomatis
+
 ./xueue enc -k k.bin data data.xue                        # XUE1 level 3, semua core
 ./xueue enc -k k.bin -level 5 -ad v1 -ad proyek:a data data.xue   # pivot tiap potongan; -ad diulang = AD banyak bagian
 ./xueue dec -k k.bin -ad v1 -ad proyek:a data.xue data    # format dikenali otomatis
@@ -102,6 +123,36 @@ make build-secret         # disarankan di linux/amd64 dan arm64 (tanpa itu: make
 
 Password tidak pernah diterima lewat argumen baris perintah, karena argumen terlihat oleh proses lain lewat `ps`.
 
+### Fitur langka: ambang, kunci-waktu, bisa disangkal
+
+Ketiga format ini jarang ada di alat enkripsi file lain (age dan GPG tidak punya). Semuanya memakai XUE3 sebagai isi.
+
+```bash
+# XTH1: brankas bersama, butuh 2 dari 3 orang
+./xueue enc -threshold 2 -to ani.xpk -to budi.xpk -to cici.xpk wasiat.pdf wasiat.xth
+./xueue share -sk ani.xsk -to cici.xpk wasiat.xth ani.xsh      # Ani mengirim bagiannya ke Cici, terenkripsi
+./xueue dec -sk cici.xsk -share ani.xsh wasiat.xth wasiat.pdf  # Cici + bagian Ani = 2 dari 3
+
+# XTL1: kapsul waktu, baru terbuka setelah kira-kira 72 jam komputasi
+./xueue enc -lock 72h surat.txt surat.xtl
+./xueue dec -state kemajuan.bin surat.xtl surat.txt            # Ctrl-C menyimpan kemajuan, jalankan lagi untuk lanjut
+
+# XDN1: password asli membuka isi asli, password umpan membuka isi umpan
+./xueue enc -deniable -decoy belanja.txt -capacity 16 rahasia.txt brankas.bin   # kontainer 16 MiB
+./xueue dec -deniable brankas.bin isi.txt                      # isi yang keluar tergantung password
+```
+
+XTL1 menyimpan 34 titik periksa, jadi puzzle palsu atau rusak ketahuan di 0,02% kerja pertama, dan `enc -lock`
+menampilkan perkiraan waktu untuk penyerang yang memakai GMP. XDN1 memakai kelas kontainer (1, 2, 4 ... MiB, atau
+`-capacity`), sehingga ukuran file tidak membocorkan panjang isi. XTH1 tetap terbuka walau ada bagian palsu, selama
+bagian jujur cukup, dan memberi tahu bagian mana yang palsu.
+
+Batas jujurnya: waktu XTL1 adalah perkiraan (CPU lebih cepat atau perangkat keras khusus membukanya lebih awal, dan
+RSA 2048 bit tidak tahan komputer kuantum). Penyangkalan XDN1 gagal bila penyerang punya dua versi file yang sama dari
+waktu berbeda, atau bila isi asli butuh kelas kontainer yang lebih besar dari umpan. Penggabung XTH1 akhirnya
+mengetahui kunci file. Detail di
+[`SPEC.md`](SPEC.md) bagian 17.
+
 ### Kanal aman (seperti TLS, tanpa sertifikat)
 
 ```bash
@@ -110,7 +161,7 @@ Password tidak pernah diterima lewat argumen baris perintah, karena argumen terl
 ./xueue fingerprint server.xpk                            # cocokkan sidik jari lewat jalur lain
 
 # tunnel SSH lewat XCH1, hanya klien terdaftar
-./xueue serve -sk server.xsk -listen :7000 -forward 127.0.0.1:22 -allow laptop.xpk
+./xueue serve -sk server.xsk -listen :7000 -forward 127.0.0.1:22 -allow laptop.xpk   # -forward wajib -allow (atau -open)
 ./xueue connect -pub server.xpk -sk laptop.xsk -listen 127.0.0.1:2222 host:7000
 ssh -p 2222 127.0.0.1
 ```
@@ -175,6 +226,17 @@ utuh melewati 87 kali putus; record yang diubah, diulang, ditukar, atau dihapus 
 Bagian kunci publik memakai ML-KEM-768 (standar NIST FIPS 203) yang digabung dengan X25519, aman selama salah satunya
 aman. Ini kriptografi *post-quantum*, bukan *quantum cryptography* (yang memakai fisika kuantum seperti QKD).
 
+**Diserang AI.** Jaringan saraf gaya Gohr (alat yang sama menembus 7 dari 22 ronde Speck32/64, dan dengan benar
+melaporkan "acak" di ronde 8) membedakan XUE-AE2 dari acak sampai ronde 3. Dengan trik kriptanalis, yaitu mengupas
+difusi lane ronde terakhir dari keystream tanpa kunci, ronde 4 ikut tertembus (58,6%, 2 juta sampel); ronde 5 tetap
+seperti acak, dan uji statistik klasik sepakat di setiap titik. Margin terhadap serangan terbaik kami: 20 dari 24
+ronde. Ulangi dengan `make neural`; coba kalahkan lewat [`CHALLENGE.md`](CHALLENGE.md).
+
+**Mode standar XUE3.** Untuk data nyata, Xueue memakai fondasi yang sudah diaudit dunia: AES-256-GCM per potongan
+dengan pivot kunci HKDF-SHA-512, Argon2id (RFC 9106, ditulis sendiri dalam Go murni dan dicocokkan dengan implementasi
+resmi) untuk password, dan X25519 + ML-KEM-768 dengan penggabung SHA3-256 untuk kunci publik. XUE-AE2 boleh
+ditambahkan sebagai lapisan dalam (`-xue`), tetapi tidak pernah menjadi satu-satunya pelindung.
+
 **Kebersihan memori.** Kunci rantai disimpan di memori terkunci di luar heap Go (`mlock`, tidak ikut swap dan core
 dump). Dengan `make build-secret`, setiap operasi kunci berjalan di `runtime/secret.Do`; uji pindai memori proses
 menemukan **0** sisa kunci untuk XUE1 dan XUE2.
@@ -184,12 +246,17 @@ menemukan **0** sisa kunci untuk XUE1 dan XUE2.
 | sudah ada | belum ada |
 |---|---|
 | Batas jalur: 3 ronde >= 14 (diferensial) / >= 13 (linear) S-box aktif lewat SAT; 24 ronde >= 116 | Analisis pihak ketiga |
-| Waktu konstan terukur (dudect, 10^6 sampel, semua \|t\| < 3) | Analisis formal protokol XCH1 (ProVerif/Tamarin) |
+| Waktu konstan terukur (dudect, 10^6 sampel, semua \|t\| < 3) | Hasil ProVerif pertama yang lolos (model baru akan dijalankan di CI); model simbolik tidak memeriksa ketersediaan atau DoS |
 | Serangan kubus nonce: bocor sampai ronde 4, acak dari ronde 5 (margin 19 ronde) | Bukti terhadap clustering/hull |
+| Serangan AI (neural distinguisher, dikalibrasi pada Speck32/64) dan differential-linear menyeluruh (semua beda 1 bit, topeng 1 dan 2 bit, sampai 1,3 x 10^8 pasangan per ronde): menembus 4 dari 24 ronde, acak dari ronde 5 | Serangan AI terarah oleh peneliti lain ([`CHALLENGE.md`](CHALLENGE.md)) |
+| Model formal ProVerif untuk handshake XCH1 (kerahasiaan maju, pascakuantum, autentikasi, resume), dijalankan di CI | Bukti komputasional (model simbolik menganggap primitif sempurna) |
+| Argon2id dan BLAKE2b sendiri cocok dengan vektor RFC 9106 / 7693 dan argon2-cffi | Audit implementasi oleh pihak ketiga |
 | Vektor uji Go = referensi Python, bit demi bit, untuk semua format | Analisis memory-hardness formal untuk KDF password |
-| Fuzz 8 target, race detector, big-endian (s390x), interop lintas arsitektur | |
+| Audit rantai serangan tiga putaran: 15 celah dibuktikan dengan PoC lalu ditambal (antara lain replay resume dan pelacakan lintas IP di XCH1, biaya KDF di semua format password, ukuran XDN1 yang membocorkan isi kedua, plaintext ke disk sebelum terautentikasi, tunnel dan forward yang terbuka tanpa sengaja); `govulncheck` di CI | Audit mesin sesi XCH1 oleh pihak ketiga |
+| XCH1 diperkuat: sesi terputus tertua digusur saat penuh, batas handshake per IP, anggaran memori total, fuzz mesin sesi dengan record terautentikasi | Referensi Python independen untuk XTH1, XTL1, XDN1 |
+| Fuzz 16 target, race detector, big-endian (s390x), interop lintas arsitektur | |
 
-Model ancaman, asumsi, dan 15 pertanyaan terbuka untuk reviewer ada di [`REVIEW.md`](REVIEW.md). Hasil uji dan
+Model ancaman, asumsi, dan 21 pertanyaan terbuka untuk reviewer ada di [`REVIEW.md`](REVIEW.md). Hasil uji dan
 pengukuran lengkap di [`RESULTS.txt`](RESULTS.txt). Temuan serangan sangat diterima: buka issue.
 
 ## Kecepatan
@@ -199,6 +266,9 @@ Xeon 2,1 GHz, 2 vCPU yang dipakai bersama, Go 1.27, file 200 MB termasuk I/O dis
 | operasi | MB/s |
 |---|---|
 | enc / dec XUE1 level 3, semua core | 108 / 104 |
+| enc XUE3 (mode standar, AES-256-GCM, satu core) | ~1.080 |
+| enc XUE3 dengan lapisan XUE-AE2 | ~77 |
+| Argon2id default (64 MiB, t=3, p=4) | ~0,2 s |
 | enc / dec XUE2 level 4 (kaskade) | 69 / 69 |
 | enc / dec XUE2 level 6 (paranoid) | 22 / 40 |
 | enc / dec XRC1 (kunci publik) | 111 / 125 |
@@ -213,6 +283,10 @@ Ukur di mesinmu sendiri dengan `make speed`.
 docs/logo.png                         logo
 LICENSE                               lisensi MIT
 SPEC.md  REVIEW.md  RESULTS.txt       spesifikasi, paket reviewer, hasil ukur
+CHALLENGE.md  SECURITY.md  CHANGELOG.md   tantangan kriptanalisis, cara lapor celah, catatan rilis
+xue3.go argon2.go                     XUE3/XRC3 mode standar, Argon2id + BLAKE2b (Go murni)
+threshold.go timelock.go deniable.go  XTH1 ambang, XTL1 kunci-waktu, XDN1 bisa disangkal
+formal/                               model ProVerif handshake XCH1 (make formal)
 xueue.go hash.go xof.go aead.go ae2.go    permutasi, hash, XOF, MAC, AEAD
 stream.go password.go recipient.go    XUE1, XPW1, XRC1
 secure.go secure_recipient.go         XUE2, XRC2
@@ -220,8 +294,8 @@ channel_hs.go channel.go              kanal XCH1
 tree.go sig.go legacy*.go             hash pohon, tanda tangan, kompatibilitas format NOL lama
 burn.go secret_*.go locked*.go        penghapusan memori, runtime/secret, arena terkunci
 cmd/xueue                             CLI
-cmd/xueueanalyze                      alat serang-diri (waktu konstan, batas jalur, kubus nonce)
-tools/                                referensi Python (sumber kebenaran) dan generator vektor uji
+cmd/xueueanalyze                      alat serang-diri (waktu konstan, batas jalur, kubus nonce, differential-linear, neural)
+tools/                                referensi Python (sumber kebenaran), generator vektor uji, pelatih neural distinguisher
 testdata/legacy                       file asli dari versi NOL terakhir
 nol/                                  arsip NOL, pendahulu Xueue (modul Go tersendiri)
 ```

@@ -927,7 +927,7 @@ func NewSecurePasswordReader(r io.Reader, password []byte, p PasswordParams, max
 		if !q.valid() {
 			return nil, errPWParams
 		}
-		if q.MemLog2 > maxMemLog2 {
+		if q.costTooHigh(maxMemLog2) {
 			return nil, ErrPasswordCost
 		}
 		return securePasswordMaster(password, salt, q), nil

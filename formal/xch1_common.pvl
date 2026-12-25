@@ -1,0 +1,50 @@
+(* Bagian bersama model ProVerif XCH1 (SPEC.md bagian 15). Dirangkai oleh gen.sh menjadi xch1_fs.pv dan xch1_pq.pv. *)
+
+free c: channel.
+
+type exponent.
+type G.
+type skey.
+type pkey.
+type key.
+
+(* X25519 sebagai Diffie-Hellman simbolik *)
+const g: G.
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ML-KEM-768 sebagai KEM: hanya pemegang kunci privat bisa mendapatkan rahasia dari ciphertext *)
+fun kpk(skey): pkey.
+fun kem_ct(pkey, bitstring): bitstring.
+fun kem_ss(pkey, bitstring): bitstring.
+reduc forall sk: skey, r: bitstring; kem_dec(sk, kem_ct(kpk(sk), r)) = kem_ss(kpk(sk), r).
+
+fun g2b(G): bitstring [typeConverter].
+fun pk2b(pkey): bitstring [typeConverter].
+fun k2b(key): bitstring [typeConverter].
+
+(* rantai kunci (XUE-MAC dan HKDF digabung: secara simbolik keduanya menyerap rahasia yang sama) *)
+const ck0: key.
+fun mix(key, bitstring): key.
+fun derive(key, bitstring, bitstring): key.
+fun h(bitstring): bitstring.
+fun tk(key): bitstring.  (* tiket resume = SHA3("XCH1/ticket" || rs)[:16] *)
+const L_m1, L_m2, L_m3, L_c2s, L_s2c, L_res, L_r1, L_r2: bitstring [data].
+const empty, authflag: bitstring [data].
+
+(* kaskade AES-256-GCM(XUE-AE2(...)) sebagai satu AEAD *)
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+table allowed(G, pkey).
+table sessions(bitstring, key).
+
+free secA_c2s, secA_s2c, secB_c2s, secB_s2c, secR_c2s: bitstring [private].
+
+event ClientAccepts(G, pkey, key, key).
+event ServerRuns(G, pkey, key, key).
+event ClientRunsAuth(G, pkey, key, key).
+event ServerAcceptsAuth(G, pkey, key, key).
+event ClientResumeRuns(key).
+event ServerResumed(key).
+event ClientDone.

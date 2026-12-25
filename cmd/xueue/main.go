@@ -13,7 +13,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Xyra77/Xueue"
 )
@@ -35,7 +37,8 @@ const usage = `xueue (EKSPERIMENTAL, belum pernah direview pihak lain)
                                             paranoid (48 ronde, pivot tiap potongan, padding, cek ulang, kebersihan
                                             memori). -pad/-stealth/-verify/-level 6 otomatis memakai -secure
   xueue dec [-k keyfile | -sk kunci.xsk | -pass-file f] [-ad teks]... [-min-level n] [-max-mem 1024] in out
-                                            dekripsi; format dikenali otomatis (XUE1/XPW1/XRC1, juga NOL lama
+                                            dekripsi (plaintext ditahan di memori sampai seluruh file terautentikasi,
+                                            sampai -buffer 64 MiB); format dikenali otomatis (XUE1/XPW1/XRC1, juga NOL lama
                                             NOL3/NOL2/NOL1); file siluman butuh -stealth (dan -mem/-passes yang
                                             sama bila berpassword); gagal => kode keluar 1,
                                             file tujuan tidak dibuat (ke stdout: keluaran tidak lengkap, buang)
@@ -46,19 +49,40 @@ const usage = `xueue (EKSPERIMENTAL, belum pernah direview pihak lain)
   xueue sig-keygen [-height 10] [-force] -priv sk -pub pk   kunci XUE-SIG (BERSTATUS, tiap indeks sekali pakai)
   xueue sign -priv sk [-o sig] file           tanda tangan; kunci di-lock, state disimpan (fsync) SEBELUM tanda tangan ditulis
   xueue verify -pub pk -sig sig file          kode keluar 0 = sah, 1 = tidak sah
-  xueue serve -sk server.xsk [-listen :7000] [-forward host:port] [-allow klien.xpk]... [-min-level n]
+  xueue serve -sk server.xsk [-listen :7000] [-forward host:port -allow klien.xpk... | -open] [-min-level n]
                                             kanal aman XCH1 (X25519 + ML-KEM-768, kaskade XUE-AE2 + AES-GCM,
                                             pivot per level, sesi tahan putus/pindah IP); tanpa -forward:
-                                            pipa stdin/stdout untuk satu sesi
+                                            pipa stdin/stdout untuk satu sesi; -forward wajib -allow (atau
+                                            -open bila memang sengaja terbuka untuk siapa pun)
   xueue connect -pub server.xpk [-sk klien.xsk] [-level 1..6] [-listen 127.0.0.1:port] host:port
                                             sambung ke serve; tanpa -listen: pipa stdin/stdout,
-                                            dengan -listen: tunnel lokal (mis. ssh -p port 127.0.0.1)
+                                            dengan -listen: tunnel lokal (mis. ssh -p port 127.0.0.1); alamat
+                                            non-loopback ditolak kecuali -listen-any
   xueue fingerprint kunci.xpk|kunci.xsk ...   sidik jari kunci untuk dicocokkan lewat jalur lain
+  xueue enc -std [-xue] [-level 1..6] [-pad] -k k.bin | -p | -to a.xpk  in out
+                                            XUE3 mode standar (AES-256-GCM, HKDF-SHA-512, Argon2id, X25519+ML-KEM-768);
+                                            -xue menambah lapisan XUE-AE2; DISARANKAN untuk data nyata
+  xueue enc -threshold k -to a.xpk -to b.xpk -to c.xpk... in out
+                                            XTH1 ambang: file hanya terbuka bila k dari n penerima bekerja sama
+  xueue share -sk milikku.xsk -to penggabung.xpk file.xth bagian.xsh
+                                            XTH1: kirim bagianmu, terenkripsi, ke orang yang akan membuka file
+  xueue dec -sk penggabung.xsk -share a.xsh [-share b.xsh]... file.xth out
+                                            XTH1: buka dengan k bagian (bagian penggabung sendiri ikut otomatis)
+  xueue enc -lock 72h | -lock-t n in out    XTL1 kunci-waktu: baru bisa dibuka setelah sekian lama komputasi
+                                            berurutan (puzzle RSW); tidak ada kunci yang bisa mempercepat
+  xueue dec [-state s.bin] [-max-lock 720h] file.xtl out
+                                            XTL1: pecahkan puzzle (Ctrl-C menyimpan kemajuan ke -state); puzzle
+                                            palsu ketahuan di titik periksa pertama (t/4096)
+  xueue enc -deniable [-decoy umpan.txt] [-capacity MiB] [-pass-file f] [-decoy-pass-file g] rahasia.txt out
+                                            XDN1 bisa disangkal: dua password membuka dua isi berbeda, seluruh file
+                                            tampak acak, dan tidak bisa dibuktikan ada isi kedua
+  xueue dec -deniable [-pass-file f] in out XDN1: buka isi milik password ini
+  xueue version                             versi, versi Go, dan apakah runtime/secret aktif
   xueue doctor                              periksa sistem: swap, hibernasi, enkripsi disk, core dump, ptrace, mlock
   xueue selftest                              cek cepat kebenaran terhadap vektor referensi Python
 
 Password: prompt tanpa echo di terminal (Linux/macOS), atau -pass-file (baris pertama), atau variabel
-lingkungan XUEUE_PASS. Password tidak pernah diterima lewat argumen (terlihat oleh proses lain).
+lingkungan XUEUE_PASS (XUEUE_PASS2 untuk password umpan XDN1). Password tidak pernah diterima lewat argumen (terlihat oleh proses lain).
 "-" berarti stdin/stdout. enc/dec memakai memori tetap berapa pun ukuran file.
 `
 
@@ -125,7 +149,7 @@ func writeAll(path string, data []byte, perm os.FileMode) {
 }
 
 func loadKey(path string) []byte {
-	b := readAll(path)
+	b := readSecret(path)
 	if len(b) == xueue.KeySize {
 		return b
 	}
@@ -218,11 +242,32 @@ func cmdCrypt(enc bool, args []string) {
 	hardenF := fs.Bool("harden", false, "kebersihan memori: tanpa core dump, kunci RAM bila diizinkan (otomatis di level 6)")
 	minLevel := fs.Int("min-level", 1, "dec: tolak file dengan level di bawah ini")
 	workers := fs.Int("j", 0, "jumlah core (0 = semua)")
+	stdF := fs.Bool("std", false, "enc: format XUE3 mode standar (AES-256-GCM, HKDF, Argon2id, ML-KEM); DISARANKAN untuk data nyata")
+	xueF := fs.Bool("xue", false, "enc -std: tambahkan lapisan XUE-AE2 di dalam AES-256-GCM")
+	argonMem := fs.Int("argon-mem", 64, "enc -std -p: memori Argon2id dalam MiB (pangkat 2)")
+	argonT := fs.Int("argon-t", 3, "enc -std -p: putaran Argon2id (1..16)")
+	argonP := fs.Int("argon-p", 4, "enc -std -p: jalur paralel Argon2id")
+	thresh := fs.Int("threshold", 0, "enc: XTH1, file hanya terbuka bila k dari semua -to bekerja sama (k >= 2)")
+	var shares adFlag
+	fs.Var(&shares, "share", "dec XTH1: bagian dari pemegang lain (hasil xueue share); boleh diulang")
+	lockD := fs.Duration("lock", 0, "enc: XTL1, kunci-waktu; file baru bisa dibuka setelah sekian lama komputasi (mis. 2h, 72h)")
+	lockT := fs.Uint64("lock-t", 0, "enc: XTL1 dengan jumlah kuadrat yang ditentukan langsung")
+	stateF := fs.String("state", "", "dec XTL1: berkas status untuk menyimpan dan melanjutkan kemajuan")
+	maxLock := fs.Duration("max-lock", 720*time.Hour, "dec XTL1: tolak puzzle yang perkiraannya lebih lama dari ini")
+	bufMiB := fs.Int("buffer", 64, "dec: tahan plaintext sampai sebesar ini (MiB) di memori sampai seluruh file terautentikasi")
+	capF := fs.Int64("capacity", 0, "enc -deniable: kapasitas isi minimal dalam MiB (sama untuk semua file XDN1-mu)")
+	deniableF := fs.Bool("deniable", false, "XDN1: file yang bisa disangkal (dua password, dua isi, seluruh file tampak acak)")
+	decoyF := fs.String("decoy", "", "enc -deniable: file umpan yang terbuka dengan password kedua")
+	decoyPass := fs.String("decoy-pass-file", "", "enc -deniable: password umpan dari file (atau XUEUE_PASS2)")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
 		fatal("pakai: xueue enc|dec [-k keyfile | -p | -to pub.xpk | -sk priv.xsk] [-ad teks]... in out")
 	}
 	inPath, outPath := fs.Arg(0), fs.Arg(1)
+	if *bufMiB < 0 {
+		fatal("-buffer harus >= 0")
+	}
+	plainBufLimit = *bufMiB << 20
 	if inPath != "-" && outPath != "-" && sameFile(inPath, outPath) {
 		fatal("file masukan dan keluaran tidak boleh sama")
 	}
@@ -237,6 +282,44 @@ func cmdCrypt(enc bool, args []string) {
 		harden(true)
 	} else if secure || !enc {
 		harden(false) // tetap matikan dump secara diam-diam untuk mode aman dan dekripsi
+	}
+	stdLevel := func() int {
+		if levelSet {
+			return *level
+		}
+		return 3
+	}
+	so := func() *xueue.StdOptions {
+		return &xueue.StdOptions{Level: stdLevel(), Pad: *padF, XueLayer: *xueF, Verify: *verifyF, AD: ad.bytes()}
+	}
+	if *deniableF {
+		if enc {
+			encDeniable(inPath, *decoyF, outPath, *passFile, *decoyPass, *capF<<20)
+		} else {
+			decDeniable(inPath, outPath, *passFile)
+		}
+		return
+	}
+	if enc && *thresh != 0 {
+		encThreshold(inPath, outPath, to.parts, *thresh, so())
+		return
+	}
+	if enc && (*lockD != 0 || *lockT != 0) {
+		encTimeLock(inPath, outPath, *lockD, *lockT, so())
+		return
+	}
+	if enc && (*stdF || *xueF) {
+		if *stealthF {
+			fatal("-stealth hanya untuk XUE2 (-secure)")
+		}
+		lv := *level
+		if !levelSet {
+			lv = 3
+		}
+		encStd(inPath, outPath, *kf, *usePW, to.parts, *passFile,
+			xueue.Argon2Params{Time: uint32(*argonT), MemoryKiB: uint32(*argonMem) * 1024, Parallelism: uint8(*argonP)},
+			&xueue.StdOptions{Level: lv, Pad: *padF, XueLayer: *xueF, Verify: *verifyF, AD: ad.bytes()})
+		return
 	}
 	if enc && secure {
 		lv := *level
@@ -329,6 +412,29 @@ func cmdCrypt(enc bool, args []string) {
 			fatal("-max-mem harus pangkat 2 antara 1 dan 65536 (MiB)")
 		}
 		pt, err = xueue.NewPasswordReader(r, readPassword(*passFile, false), ml, opts)
+	case xueue.FormatXUE3:
+		so := &xueue.StdOptions{AD: ad.bytes(), MinLevel: *minLevel}
+		if head2, _ := r.Peek(8); len(head2) == 8 && head2[7]&2 != 0 {
+			pt, err = xueue.NewStdPasswordReader(r, readPassword(*passFile, false), uint32(*maxMemMiB)*1024, so)
+		} else {
+			if *kf == "" {
+				fatal("file XUE3 ini butuh -k keyfile")
+			}
+			pt, err = xueue.NewStdReader(r, loadKey(*kf), so)
+		}
+	case xueue.FormatXTH1:
+		pt, err = decThreshold(r, r.Peek, *skf, shares.parts, &xueue.StdOptions{AD: ad.bytes(), MinLevel: *minLevel})
+	case xueue.FormatXTL1:
+		pt, err = decTimeLock(r, *stateF, *maxLock, &xueue.StdOptions{AD: ad.bytes(), MinLevel: *minLevel})
+	case xueue.FormatXRC3:
+		if *skf == "" {
+			fatal("file XRC3 butuh -sk kunci.xsk")
+		}
+		sk, perr := xueue.ParseRecipientPrivateKey(readSecret(*skf))
+		if perr != nil {
+			fatal("%s: %v", *skf, perr)
+		}
+		pt, err = xueue.NewStdRecipientReader(r, sk, &xueue.StdOptions{AD: ad.bytes(), MinLevel: *minLevel})
 	case xueue.FormatXUE2:
 		sopts := &xueue.SecureOptions{AD: ad.bytes(), MinLevel: *minLevel, Workers: *workers}
 		if head2, _ := r.Peek(8); len(head2) == 8 && head2[7]&2 != 0 {
@@ -347,7 +453,7 @@ func cmdCrypt(enc bool, args []string) {
 		if *skf == "" {
 			fatal("file XRC2 butuh -sk kunci.xsk")
 		}
-		sk, perr := xueue.ParseRecipientPrivateKey(readAll(*skf))
+		sk, perr := xueue.ParseRecipientPrivateKey(readSecret(*skf))
 		if perr != nil {
 			fatal("%s: %v", *skf, perr)
 		}
@@ -356,7 +462,7 @@ func cmdCrypt(enc bool, args []string) {
 		if *skf == "" {
 			fatal("file XRC1 butuh -sk kunci.xsk")
 		}
-		sk, perr := xueue.ParseRecipientPrivateKey(readAll(*skf))
+		sk, perr := xueue.ParseRecipientPrivateKey(readSecret(*skf))
 		if perr != nil {
 			fatal("%s: %v", *skf, perr)
 		}
@@ -368,12 +474,12 @@ func cmdCrypt(enc bool, args []string) {
 		fmt.Fprintf(os.Stderr, "xueue: file format lama %s (keluarga NOL), dibuka dalam mode kompatibel\n", f)
 		pt, err = xueue.NewLegacyReader(r, loadKey(*kf), opts)
 	default:
-		fatal("format file tidak dikenali (file siluman? pakai -stealth)")
+		fatal("format file tidak dikenali (file siluman? pakai -stealth; file yang bisa disangkal? pakai -deniable)")
 	}
 	if err != nil {
 		fatal("%v (tidak ada yang ditulis)", err)
 	}
-	if err := withOutput(outPath, 0o600, func(w io.Writer) error {
+	if err := withPlainOutput(outPath, func(w io.Writer) error {
 		_, err := io.Copy(w, pt)
 		return err
 	}); err != nil {
@@ -385,6 +491,60 @@ func cmdCrypt(enc bool, args []string) {
 }
 
 // encSecure: enkripsi XUE2 / XRC2.
+func encStd(inPath, outPath, kf string, usePW bool, to []string, passFile string, a xueue.Argon2Params, o *xueue.StdOptions) {
+	modes := 0
+	for _, on := range []bool{kf != "", usePW, len(to) > 0} {
+		if on {
+			modes++
+		}
+	}
+	if modes != 1 {
+		fatal("enc -std butuh tepat satu dari: -k keyfile, -p (password), -to kunci.xpk")
+	}
+	if o.Level < 1 || o.Level > 6 {
+		fatal("level harus 1..6")
+	}
+	var open func(w io.Writer) (*xueue.StdWriter, error)
+	switch {
+	case kf != "":
+		key := loadKey(kf)
+		open = func(w io.Writer) (*xueue.StdWriter, error) { return xueue.NewStdWriter(w, key, o) }
+	case usePW:
+		if a.MemoryKiB == 0 || a.MemoryKiB&(a.MemoryKiB-1) != 0 {
+			fatal("-argon-mem harus pangkat 2 (MiB)")
+		}
+		pw := readPassword(passFile, true)
+		open = func(w io.Writer) (*xueue.StdWriter, error) { return xueue.NewStdPasswordWriter(w, pw, a, o) }
+	default:
+		var pubs []*xueue.RecipientPublicKey
+		for _, f := range to {
+			pk, err := xueue.ParseRecipientPublicKey(readAll(f))
+			if err != nil {
+				fatal("%s: %v", f, err)
+			}
+			pubs = append(pubs, pk)
+		}
+		open = func(w io.Writer) (*xueue.StdWriter, error) { return xueue.NewStdRecipientWriter(w, pubs, o) }
+	}
+	in, err := openInput(inPath)
+	if err != nil {
+		fatal("%v", err)
+	}
+	defer in.Close()
+	if err := withOutput(outPath, 0o644, func(w io.Writer) error {
+		sw, err := open(w)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(sw, in); err != nil {
+			return err
+		}
+		return sw.Close()
+	}); err != nil {
+		fatal("%v", err)
+	}
+}
+
 func encSecure(fs *flag.FlagSet, inPath, outPath string, level int, kf string, usePW bool, to []string, passFile string,
 	memMiB, passes, workers int, ad [][]byte, o xueue.SecureOptions) {
 	modes := 0
@@ -474,7 +634,7 @@ func decStealth(inPath, outPath, kf, skf, passFile string, memMiB, passes, maxMe
 	if err != nil {
 		fatal("%v (tidak ada yang ditulis)", err)
 	}
-	if err := withOutput(outPath, 0o600, func(w io.Writer) error {
+	if err := withPlainOutput(outPath, func(w io.Writer) error {
 		_, err := io.Copy(w, pt)
 		return err
 	}); err != nil {
@@ -500,16 +660,23 @@ func mibToLog2(mib int) (int, bool) {
 // readPassword: -pass-file, lalu XUEUE_PASS, lalu prompt tanpa echo di terminal (/dev/tty + stty).
 // Password tidak pernah ditampilkan; bila tidak ada cara menyembunyikannya, program berhenti.
 func readPassword(passFile string, confirm bool) []byte {
+	return readPasswordAs(passFile, "XUEUE_PASS", "password: ", confirm)
+}
+
+// readPasswordAs: password dari file, variabel lingkungan env, atau prompt terminal dengan label prompt.
+func readPasswordAs(passFile, env, prompt string, confirm bool) []byte {
 	var pw []byte
 	switch {
 	case passFile != "":
-		b := readAll(passFile)
+		b := readSecret(passFile)
 		if i := bytes.IndexByte(b, '\n'); i >= 0 {
 			b = b[:i]
 		}
 		pw = bytes.TrimSuffix(b, []byte("\r"))
-	case os.Getenv("XUEUE_PASS") != "":
-		pw = []byte(os.Getenv("XUEUE_PASS"))
+	case os.Getenv(env) != "":
+		pw = []byte(os.Getenv(env))
+		// hapus dari lingkungan proses: /proc/<pid>/environ dan proses anak (stty) tidak lagi melihatnya (celah I)
+		os.Unsetenv(env)
 	default:
 		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 		if err != nil {
@@ -533,8 +700,8 @@ func readPassword(passFile string, confirm bool) []byte {
 			}
 			return []byte(strings.TrimRight(line, "\r\n"))
 		}
-		pw = ask("password: ")
-		if confirm && !bytes.Equal(pw, ask("ulangi password: ")) {
+		pw = ask(prompt)
+		if confirm && !bytes.Equal(pw, ask("ulangi "+prompt)) {
 			fatal("password tidak sama")
 		}
 	}
@@ -693,7 +860,7 @@ func cmdSign(args []string) {
 	cleanups = append(cleanups, func() { os.Remove(lock) })
 	defer os.Remove(lock)
 
-	k, err := xueue.ParsePrivateKey(readAll(*priv))
+	k, err := xueue.ParsePrivateKey(readSecret(*priv))
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -834,6 +1001,9 @@ func cmdSelftest() {
 	fmt.Println("semua OK")
 }
 
+// version diisi saat rilis: -ldflags "-X main.version=v0.1.0".
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
@@ -847,13 +1017,15 @@ func main() {
 		cmdPKKeygen(args)
 	case "doctor":
 		cmdDoctor()
+	case "version", "-version", "--version":
+		fmt.Printf("xueue %s (%s, %s/%s, runtime/secret: %v)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH, xueue.SecretErasure)
 	case "serve":
 		cmdServe(args)
 	case "connect":
 		cmdConnect(args)
 	case "fingerprint":
 		for _, f := range args {
-			if k, err := xueue.ParseRecipientPrivateKey(readAll(f)); err == nil {
+			if k, err := xueue.ParseRecipientPrivateKey(readSecret(f)); err == nil {
 				fmt.Println(k.Public().Fingerprint(), f)
 			} else {
 				fmt.Println(loadPub(f).Fingerprint(), f)
@@ -875,6 +1047,8 @@ func main() {
 		cmdSign(args)
 	case "verify":
 		cmdVerify(args)
+	case "share":
+		cmdShare(os.Args[2:])
 	case "selftest":
 		cmdSelftest()
 	default:

@@ -12,6 +12,10 @@ import (
 
 // Penanda format file keluarga NOL lama dan Xueue (4 byte pertama file).
 const (
+	FormatXUE3 = "XUE3" // mode standar (AES-256-GCM, HKDF, Argon2id); format yang disarankan untuk data nyata
+	FormatXRC3 = "XRC3" // mode standar untuk kunci publik
+	FormatXTH1 = "XTH1" // ambang k-dari-n penerima
+	FormatXTL1 = "XTL1" // kunci-waktu (baru terbuka setelah sekian kuadrat berurutan)
 	FormatXUE1 = "XUE1" // stream dengan kunci simetris
 	FormatXPW1 = "XPW1" // stream dengan password
 	FormatXRC1 = "XRC1" // stream untuk penerima kunci publik
@@ -20,14 +24,14 @@ const (
 	FormatNOL1 = "NOL1"
 )
 
-// DetectFormat mengembalikan penanda format dari awal file (XUE1, XUE2, XPW1, XRC1, XRC2, NOL3, NOL2, NOL1),
-// atau "". File XUE2 siluman sengaja tidak bisa dikenali (hasilnya "").
+// DetectFormat mengembalikan penanda format dari awal file (XUE3, XRC3, XTH1, XTL1, XUE1, XUE2, XPW1, XRC1, XRC2,
+// NOL3, NOL2, NOL1), atau "". File XUE2 siluman dan XDN1 sengaja tidak bisa dikenali (hasilnya "").
 func DetectFormat(head []byte) string {
 	if len(head) < 4 {
 		return ""
 	}
 	switch f := string(head[:4]); f {
-	case FormatXUE1, FormatXUE2, FormatXPW1, FormatXRC1, FormatXRC2, FormatNOL3, FormatNOL2, FormatNOL1:
+	case FormatXUE3, FormatXRC3, FormatXTH1, FormatXTL1, FormatXUE1, FormatXUE2, FormatXPW1, FormatXRC1, FormatXRC2, FormatNOL3, FormatNOL2, FormatNOL1:
 		return f
 	}
 	return ""

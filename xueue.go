@@ -54,6 +54,11 @@ func linInv(s *State) {
 	}
 }
 
+// InvDiffusion membalik langkah difusi per lane (langkah terakhir setiap ronde). Lane saling bebas, jadi lane yang
+// tidak diketahui boleh diisi nol tanpa memengaruhi lane lain. Untuk kriptanalisis: penyerang XUE-AE2 bisa
+// "mengupas" difusi ronde terakhir dari keystream (lane 0-1) tanpa mengetahui kunci.
+func (s *State) InvDiffusion() { linInv(s) }
+
 // Permute menerapkan XUE-P sebanyak rounds ronde. Tiap ronde:
 // lane 3 ^= RC[r]; S-box 4-bit pada tiap kolom; difusi per lane.
 func (s *State) Permute(rounds int) {

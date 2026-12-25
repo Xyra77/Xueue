@@ -1,0 +1,7 @@
+process
+  new skX: exponent; new skM: skey; new cskX: exponent; new cskM: skey;
+  insert allowed(exp(g, cskX), kpk(cskM));
+  out(c, (exp(g, skX), kpk(skM), exp(g, cskX), kpk(cskM)));
+  ( (!Server(skX, skM)) | (!ServerResume) | (!ClientAnon(exp(g, skX), kpk(skM)))
+  | (!ClientAuth(exp(g, skX), kpk(skM), cskX, cskM))
+  | (phase 1; out(c, (skX, skM, cskX, cskM))) )

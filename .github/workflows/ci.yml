@@ -1,5 +1,8 @@
 name: ci
 on: [push, pull_request]
+# token GitHub hanya-baca untuk SEMUA job: alat pihak ketiga (mis. ProVerif) yang dibobol tidak bisa mengubah repo
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -40,6 +43,15 @@ jobs:
       - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=${{ matrix.os == 'ubuntu-latest' && '1' || '0' }} GOEXPERIMENT=runtimesecret go test -count=1 -run TestMemScan -v .
       - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=${{ matrix.os == 'ubuntu-latest' && '1' || '0' }} XUEUE_MEMSCAN_MODES=xue1 go test -count=1 -run TestMemScan -v .
       - run: GOEXPERIMENT=runtimesecret go build -o xueue ./cmd/xueue && ./xueue doctor
+  govulncheck:
+    # alat resmi tim Go: cek apakah kode memanggil fungsi pustaka standar yang punya CVE yang diketahui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: stable, cache: false }
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   nol-archive:
     # arsip NOL di nol/ adalah modul terpisah; pastikan tetap bisa dibangun dan diuji
     runs-on: ubuntu-latest
@@ -48,6 +60,30 @@ jobs:
       - uses: actions/setup-go@v6
         with: { go-version: stable, cache: false }
       - run: cd nol && go vet ./... && go test -count=1 ./...
+  formal:
+    # Analisis formal handshake XCH1 dengan ProVerif (formal/). continue-on-error sampai model terkonfirmasi lolos
+    # pertama kali; setelah itu boleh dijadikan wajib.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - name: Pasang ProVerif
+        run: |
+          sudo apt-get update -q
+          # versi dan sumber dipasang tetap: opam-repository dikunci ke satu commit, yang mencatat sha256 tarball
+          # ProVerif 2.05 dari proverif.inria.fr; opam menolak tarball yang checksum-nya berbeda
+          sudo apt-get install -y -q opam
+          opam init -y -q --disable-sandboxing --bare \
+            default "git+https://github.com/ocaml/opam-repository#${OPAM_REPO_COMMIT}"
+          opam switch create -y -q pv ocaml-base-compiler.4.14.2
+          opam install -y -q --switch pv proverif.2.05
+          echo "$(opam var bin --switch pv)" >> "$GITHUB_PATH"
+        env:
+          OPAM_REPO_COMMIT: da01f8fcf288d1fb5e87ecc68850f0c4b113f901 # 24 Des 2026
+      - run: proverif -help 2>&1 | head -1 || true
+      - name: Cocokkan checksum ProVerif yang terpasang
+        run: grep -q "sha256=4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4" "$(opam var prefix --switch pv)/.opam-switch/packages/proverif.2.05/opam"
+      - run: sh formal/check.sh
   windows-macos:
     strategy:
       fail-fast: false
@@ -73,7 +109,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with: { go-version: stable, cache: false }
-      - run: pip install cryptography
+      - run: pip install cryptography argon2-cffi
       - run: python3 tools/gen_go.py && gofmt -w perm_gen.go kat_test.go kat3_test.go kat_secure_test.go kat_channel_test.go
       - run: git diff --exit-code
   cross-build:

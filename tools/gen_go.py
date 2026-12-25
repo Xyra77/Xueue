@@ -5,7 +5,7 @@ dari implementasi referensi Python (tools/nol_ref.py). Jalankan dari root proyek
     python3 tools/gen_go.py
 Referensi Python adalah sumber kebenaran; kode Go harus menghasilkan keluaran identik.
 """
-import os, random, sys
+import hashlib, os, random, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xueue_ref as nol
 
@@ -383,10 +383,41 @@ def gen_channel_kat():
     return "\n".join(L) + "\n"
 
 
+def gen_std_kat():
+    import xueue_std as xs
+    L = ["// Kode ini DIBANGKITKAN oleh tools/gen_go.py dari tools/xueue_std.py dan argon2-cffi. Jangan diedit manual.", "",
+         "package xueue", ""]
+    L.append("type argonKAT struct {\n\tpw, salt, t, m, p, n, seed int\n\ttag                         string\n}\n")
+    L.append("// Argon2id tanpa secret/ad, dari argon2-cffi (implementasi C resmi). pw = katBytes(pw, seed), salt = katBytes(salt, seed+1).")
+    L.append("var argonKATs = []argonKAT{")
+    for i, (pw, sl, t, m, p, n) in enumerate([(8, 16, 1, 32, 1, 32), (13, 16, 2, 64, 2, 32), (32, 16, 3, 100, 3, 64),
+                                             (5, 8, 1, 64, 4, 80), (20, 32, 2, 256, 1, 16), (0, 16, 1, 24, 3, 128)]):
+        seed = 300 + 2 * i
+        tag = xs.hash_secret_raw(katbytes(pw, seed), katbytes(sl, seed + 1), t, m, p, n, xs.Type.ID)
+        L.append('\t{%d, %d, %d, %d, %d, %d, %d, "%s"},' % (pw, sl, t, m, p, n, seed, tag.hex()))
+    L.append("}\n")
+    L.append("type stdKAT struct {\n\tlevel, log2c, flags, n int\n\tad                    bool\n\ttotal                 int\n\tsha                   string\n}\n")
+    L.append("// XUE3: master = katBytes(32, 201), salt = katBytes(32, 202), data = katBytes(n, 203), AD = [\"a\", \"bc\"] bila ad.")
+    L.append("var stdKATs = []stdKAT{")
+    m, salt = katbytes(32, 201), katbytes(32, 202)
+    for lv, lg, fl, n, ad in [(3, 10, 0, 3000, False), (1, 10, 0, 0, False), (5, 10, xs.F_PAD, 2500, True),
+                              (4, 10, xs.F_XUE, 4000, True), (6, 11, xs.F_XUE, 9000, True), (2, 12, xs.F_PAD | xs.F_XUE, 100, False),
+                              (3, 10, 0, 1020, False), (3, 10, 0, 2040, True)]:
+        blob = xs.encrypt(m, katbytes(n, 203), lv, lg, fl, salt, [b"a", b"bc"] if ad else [])
+        L.append('\t{%d, %d, %d, %d, %s, %d, "%s"},' % (lv, lg, fl, n, str(ad).lower(), len(blob), hashlib.sha256(blob).hexdigest()))
+    L.append("}\n")
+    pw = b"kata sandi uji"
+    blob = xs.encrypt(xs.argon2id(pw, salt, 2, 6, 2), katbytes(777, 203), 3, 10, xs.F_PW, salt, [], (2, 2, 6))
+    L.append('// XUE3 password "kata sandi uji", Argon2id t=2, 64 KiB, p=2, data = katBytes(777, 203), level 3, log2c 10.')
+    L.append('var stdPwKAT = struct {\n\ttotal int\n\tsha   string\n}{%d, "%s"}' % (len(blob), hashlib.sha256(blob).hexdigest()))
+    return "\n".join(L) + "\n"
+
+
 if __name__ == "__main__":
     open(os.path.join(ROOT, "perm_gen.go"), "w").write(gen_perm_go())
     open(os.path.join(ROOT, "kat_test.go"), "w").write(gen_kat_go() + "\n" + gen_xofmac_kat())
     open(os.path.join(ROOT, "kat3_test.go"), "w").write(gen_nol3_kat())
     open(os.path.join(ROOT, "kat_secure_test.go"), "w").write(gen_secure_kat())
     open(os.path.join(ROOT, "kat_channel_test.go"), "w").write(gen_channel_kat())
-    print("ditulis: perm_gen.go, kat_test.go, kat3_test.go, kat_secure_test.go, kat_channel_test.go")
+    open(os.path.join(ROOT, "kat_std_test.go"), "w").write(gen_std_kat())
+    print("ditulis: perm_gen.go, kat_test.go, kat3_test.go, kat_secure_test.go, kat_channel_test.go, kat_std_test.go")

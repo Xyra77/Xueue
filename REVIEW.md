@@ -6,8 +6,10 @@ saya paling ragu**, supaya waktu Anda dipakai di tempat yang paling berguna. Spe
 
 ## 1. Rekomendasi pemakaian saat ini
 
-- Data sungguhan: pakai alat yang sudah diaudit (age, GnuPG, libsodium). Bila tetap ingin Xueue, pakai **XUE2**
-  (`-secure`): kerahasiaannya bertahan selama AES-256-GCM aman, terlepas dari nasib XUE-P.
+- Data sungguhan: alat yang sudah diaudit (age, GnuPG, libsodium) tetap pilihan teraman. Bila memakai Xueue, pakai
+  **XUE3** (`-std`): kerahasiaan dan keaslian sepenuhnya dari AES-256-GCM, HKDF-SHA-512, Argon2id, dan ML-KEM-768;
+  XUE-AE2 hanya lapisan tambahan. Yang masih baru di XUE3 adalah format, kode, dan implementasi Argon2id/BLAKE2b
+  sendiri (cocok dengan vektor RFC dan argon2-cffi, belum diaudit).
 - XUE1/XPW1/XRC1 bergantung sepenuhnya pada XUE-P. Anggap sebagai objek penelitian.
 - Kanal sungguhan: pakai TLS 1.3 (Go 1.24+ sudah memakai X25519MLKEM768 secara default), WireGuard, atau SSH. XCH1
   adalah eksperimen; kaskade AES-GCM-nya menjaga kerahasiaan record walau XUE-P lemah, tetapi protokolnya sendiri baru.
@@ -77,7 +79,13 @@ Detail dan cara mengulang ada di `RESULTS.txt` dan `cmd/xueueanalyze`.
 - Avalanche penuh sejak ronde 4.
 - Waktu konstan gaya dudect, 10^6 sampel: semua |t| < 3 (ambang 4,5), kontrol positif terdeteksi.
 - Interop: Go vs Python untuk semua format; Go lintas arsitektur (amd64, 386, arm, arm64, s390x big-endian, ppc64).
-- Fuzz 7 target pada parser dan dekriptor.
+- Fuzz 8 target pada parser dan dekriptor.
+- Serangan AI (neural distinguisher gaya Gohr, dikalibrasi pada Speck32/64 dengan kontrol nol): XUE-AE2 terbedakan
+  sampai ronde 3 dari keystream mentah; dengan mengupas difusi lane ronde terakhir (tanpa kunci) ronde 4 ikut
+  tertembus (58,6%, z = 108, 2 juta sampel). Ronde 5 seperti acak. Uji bias bit klasik sepakat di setiap titik. Detail:
+  `RESULTS.txt` upgrade 9 dan 10, ulangi dengan `make neural`; tantangan terbuka di `CHALLENGE.md`.
+- Analisis formal simbolik XCH1 (ProVerif, `formal/`): kerahasiaan maju, skenario pascakuantum, autentikasi server dan
+  klien, resume. Dijalankan di CI (`make formal`).
 
 ## 5. Pertanyaan yang paling ingin saya dengar jawabannya
 
@@ -116,9 +124,28 @@ Detail dan cara mengulang ada di `RESULTS.txt` dan `cmd/xueueanalyze`.
 14. Mekanisme rahasia resume "aktif + tertunda": apakah ada urutan pesan yang membuat penyerang bisa memakai rahasia
     tertunda yang tidak pernah dikonfirmasi?
 
+**Serangan berbantuan AI**
+15. Distinguisher kita memakai beda satu bit dan MLP. Apakah beda multi-bit yang dipilih mengikuti struktur kolom
+    S-box, atau arsitektur yang memahami struktur lane (konvolusi per kolom), menembus ronde 4 atau 5?
+
+**XUE3 dan model formal**
+16. XRC3 memakai penggabung SHA3-256(ss_mlkem || ss_x25519 || ep || pk_x25519 || label) tanpa ciphertext ML-KEM di
+    dalamnya (seperti X-Wing, yang bergantung pada sifat ML-KEM). Apakah ada alasan memasukkan ciphertext ML-KEM juga?
+17. Model ProVerif menggabungkan dua rantai kunci menjadi satu dan tidak memodelkan rotasi rahasia resume. Apakah ada
+    serangan yang hanya muncul bila keduanya dimodelkan?
+
 **Implementasi**
-15. Penghapusan kunci di Go (lihat bagian 6). Apakah ada jalur di mana kunci tersalin ke heap tanpa terhapus yang
+18. Penghapusan kunci di Go (lihat bagian 6). Apakah ada jalur di mana kunci tersalin ke heap tanpa terhapus yang
     tidak tertangkap uji pindai memori?
+
+**Format langka (0.2.0)**
+19. XDN1: apakah ada cara membedakan file berisi satu isi dari file berisi dua isi tanpa password, selain dua
+    versi file dari waktu berbeda? (Contoh: pola ukuran Padmé, perilaku waktu saat membuka slot 0 lalu slot 1.)
+20. XTL1: titik periksa (hash nilai antara) mendeteksi puzzle palsu pihak ketiga lebih awal. Apakah hash nilai antara
+    membocorkan sesuatu yang mempercepat penyelesaian? Adakah cara murah membuktikan bahwa ISI benar-benar dienkripsi
+    dengan kunci dari y tanpa membuka y? (Bukti Wesolowski membuktikan y, tetapi y adalah kuncinya.)
+21. XTH1: penggabung mengetahui kunci file. Apakah ada jalan bagi k-1 pemegang yang berkomplot untuk mempelajari
+    apa pun tentang bagian pemegang lain dari stanza atau FileID?
 
 ## 6. Penghapusan kunci dari memori: apa yang dijamin dan apa yang tidak
 
@@ -165,7 +192,19 @@ distinguisher atau pemulihan kunci untuk XUE-AE2 dengan 6..8 ronde.
 
 ## 8. Kelemahan yang sudah saya ketahui
 
-- XCH1 belum dianalisis formal (mis. dengan ProVerif/Tamarin). Pola handshake meniru KEMTLS/Noise, bukan salinan pola yang sudah dibuktikan.
+Celah yang sudah ditemukan dan ditambal lewat audit rantai serangan (detail dan PoC di `RESULTS.txt` upgrade 11 dan
+`attack_chain_test.go`): replay resume XCH1 setelah m3 dibuang (A), jebolnya batas sesi lewat m3 yang ditahan (B), biaya
+Argon2id XUE3 tanpa batas putaran (C). Bagian yang paling layak diaudit ulang tetap mesin sesi XCH1.
+
+- XTH1, XTL1, XDN1 belum punya referensi Python independen; diuji di Go saja (bolak-balik, serangan, fuzz).
+- XTL1 memakai RSA 2048 bit (tidak pascakuantum) dan waktu bukanya hanya perkiraan dari kecepatan mesin pembuat.
+- XTL1 versi 2 punya titik periksa: puzzle palsu pihak ketiga ketahuan di t/4096. Pembuat jahat yang tahu phi(N)
+  tetap bisa membuat titik periksa benar lalu memakai kunci lain untuk isi; titik periksa bukan bukti kejujuran pembuat.
+- Putaran 2 audit rantai serangan (RESULTS upgrade 13) menemukan dan menambal 4 celah di format langka (D, E, F, G).
+- Putaran 3 (RESULTS upgrade 14) menambal 8 celah lagi (H sampai O). Header XCH1 masih memperlihatkan level dan flag
+  autentikasi klien; plaintext di atas `-buffer` tetap menyentuh disk.
+
+- Model ProVerif XCH1 ada (formal/), tetapi hasil pertamanya baru akan keluar dari CI; ProVerif tidak bisa dipasang di lingkungan pengembangan. Pola handshake meniru KEMTLS/Noise, bukan salinan pola yang sudah dibuktikan.
 
 - Difusi antar lane lemah per ronde (hanya lewat S-box); margin bergantung pada jumlah ronde.
 - Tidak ada sertifikat formal (DRAT) untuk batas SAT 3 ronde; minimum eksak 3 ronde belum diketahui (14..30 / 13..25).

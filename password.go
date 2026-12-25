@@ -201,7 +201,7 @@ func NewPasswordReader(r io.Reader, password []byte, maxMemLog2 int, opts *Strea
 	if !p.valid() {
 		return nil, errPWParams
 	}
-	if p.MemLog2 > maxMemLog2 {
+	if p.costTooHigh(maxMemLog2) {
 		return nil, ErrPasswordCost
 	}
 	key := pwkdf(password, hdr[8:], p.MemLog2, p.Passes)
@@ -222,4 +222,11 @@ func wipeBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
+}
+
+// costTooHigh: memori melebihi batas, ATAU kerja total (memori x putaran) lebih dari 2x batas memori. Dulu hanya
+// memori yang dibatasi, sehingga 16 putaran pada memori maksimum (sekitar 3,5 menit untuk 1 GiB) tetap diterima
+// dari file kiriman orang lain (celah K/L, setara celah C pada XUE3).
+func (p PasswordParams) costTooHigh(maxMemLog2 int) bool {
+	return p.MemLog2 > maxMemLog2 || uint64(p.Passes)<<uint(p.MemLog2) > 2<<uint(maxMemLog2)
 }

@@ -1,0 +1,127 @@
+(* Proses. LEAK_C(x) dan LEAK_S(x) diganti gen.sh: kosong untuk skenario FS, "phase 1; out(c, x)" untuk PQ. *)
+
+let ClientResume(sid: bitstring, rs: key) =
+  new eC2: exponent;
+  let r1h = (tk(rs), exp(g, eC2)) in  (* tiket resume, bukan sid (0.4.0) *)
+  let ckr = mix(ck0, k2b(rs)) in
+  let TR1 = (sid, r1h) in
+  let cr1 = aenc(derive(ckr, L_r1, TR1), h(TR1), empty) in
+  out(c, (r1h, cr1));
+  in(c, (eS2: G, cr2: bitstring));
+  let TR2 = (TR1, cr1, eS2) in
+  let ckr2 = mix(ckr, g2b(exp(eS2, eC2))) in
+  let x2 = adec(derive(ckr2, L_r2, TR2), h(TR2), cr2) in
+  let TR3 = (TR2, cr2) in
+  let rc2s = derive(ckr2, L_c2s, TR3) in
+  event ClientResumeRuns(rc2s);
+  out(c, aenc(derive(ckr2, L_m3, TR3), h(TR3), empty));
+  out(c, aenc(rc2s, empty, secR_c2s));
+  LEAK_C(eC2).
+
+let ClientAnon(spkX: G, spkM: pkey) =
+  new eC: exponent; new rS: bitstring; new dkE: skey;
+  let ctS = kem_ct(spkM, rS) in
+  let m1h = (exp(g, eC), ctS, kpk(dkE), empty) in
+  let T1 = (g2b(spkX), pk2b(spkM), m1h) in
+  let ck1 = mix(mix(ck0, kem_ss(spkM, rS)), g2b(exp(spkX, eC))) in
+  let c1 = aenc(derive(ck1, L_m1, T1), h(T1), empty) in
+  out(c, (m1h, c1));
+  in(c, ((eS: G, ctE: bitstring), c2: bitstring));
+  let ss2 = kem_dec(dkE, ctE) in
+  let T2 = (T1, c1, (eS, ctE)) in
+  let ck2 = mix(mix(ck1, g2b(exp(eS, eC))), ss2) in
+  let sid = adec(derive(ck2, L_m2, T2), h(T2), c2) in
+  let T3 = (T2, c2) in
+  let kc2s = derive(ck2, L_c2s, T3) in
+  let ks2c = derive(ck2, L_s2c, T3) in
+  out(c, aenc(derive(ck2, L_m3, T3), h(T3), empty));
+  event ClientAccepts(spkX, spkM, kc2s, ks2c);
+  event ClientDone;
+  out(c, aenc(kc2s, empty, secA_c2s));
+  ((LEAK_C(eC)) | ClientResume(sid, derive(ck2, L_res, T3))).
+
+let ClientAuth(spkX: G, spkM: pkey, cskX: exponent, cskM: skey) =
+  new eC: exponent; new rS: bitstring; new dkE: skey;
+  let ctS = kem_ct(spkM, rS) in
+  let m1h = (exp(g, eC), ctS, kpk(dkE), authflag) in
+  let T1 = (g2b(spkX), pk2b(spkM), m1h) in
+  let ck1 = mix(mix(ck0, kem_ss(spkM, rS)), g2b(exp(spkX, eC))) in
+  let c1 = aenc(derive(ck1, L_m1, T1), h(T1), (exp(g, cskX), kpk(cskM))) in
+  out(c, (m1h, c1));
+  in(c, ((eS: G, ctE: bitstring, ctC: bitstring), c2: bitstring));
+  let ss2 = kem_dec(dkE, ctE) in
+  let ss3 = kem_dec(cskM, ctC) in
+  let T2 = (T1, c1, (eS, ctE, ctC)) in
+  let ck2 = mix(mix(mix(mix(ck1, g2b(exp(eS, eC))), ss2), g2b(exp(eS, cskX))), ss3) in
+  let sid = adec(derive(ck2, L_m2, T2), h(T2), c2) in
+  let T3 = (T2, c2) in
+  let kc2s = derive(ck2, L_c2s, T3) in
+  let ks2c = derive(ck2, L_s2c, T3) in
+  event ClientRunsAuth(exp(g, cskX), kpk(cskM), kc2s, ks2c);
+  out(c, aenc(derive(ck2, L_m3, T3), h(T3), empty));
+  event ClientAccepts(spkX, spkM, kc2s, ks2c);
+  out(c, aenc(kc2s, empty, secB_c2s));
+  LEAK_C(eC).
+
+let Server(skX: exponent, skM: skey) =
+  in(c, ((eC: G, ctS: bitstring, ekE: pkey, flag: bitstring), c1: bitstring));
+  let spkX = exp(g, skX) in
+  let spkM = kpk(skM) in
+  let T1 = (g2b(spkX), pk2b(spkM), (eC, ctS, ekE, flag)) in
+  let ck1 = mix(mix(ck0, kem_dec(skM, ctS)), g2b(exp(eC, skX))) in
+  let p1 = adec(derive(ck1, L_m1, T1), h(T1), c1) in
+  new eS: exponent; new rE: bitstring; new sid: bitstring;
+  let ctE = kem_ct(ekE, rE) in
+  let ss2 = kem_ss(ekE, rE) in
+  if flag = empty then (
+    if p1 = empty then
+    let T2 = (T1, c1, (exp(g, eS), ctE)) in
+    let ck2 = mix(mix(ck1, g2b(exp(eC, eS))), ss2) in
+    let c2 = aenc(derive(ck2, L_m2, T2), h(T2), sid) in
+    let T3 = (T2, c2) in
+    let kc2s = derive(ck2, L_c2s, T3) in
+    let ks2c = derive(ck2, L_s2c, T3) in
+    event ServerRuns(spkX, spkM, kc2s, ks2c);
+    out(c, ((exp(g, eS), ctE), c2));
+    in(c, m3: bitstring);
+    if adec(derive(ck2, L_m3, T3), h(T3), m3) = empty then
+    insert sessions(sid, derive(ck2, L_res, T3));
+    out(c, aenc(ks2c, empty, secA_s2c));
+    LEAK_S(eS)
+  ) else if flag = authflag then (
+    let (cX: G, cM: pkey) = p1 in
+    get allowed(=cX, =cM) in
+    new rC: bitstring;
+    let ctC = kem_ct(cM, rC) in
+    let T2 = (T1, c1, (exp(g, eS), ctE, ctC)) in
+    let ck2 = mix(mix(mix(mix(ck1, g2b(exp(eC, eS))), ss2), g2b(exp(cX, eS))), kem_ss(cM, rC)) in
+    let c2 = aenc(derive(ck2, L_m2, T2), h(T2), sid) in
+    let T3 = (T2, c2) in
+    let kc2s = derive(ck2, L_c2s, T3) in
+    let ks2c = derive(ck2, L_s2c, T3) in
+    event ServerRuns(spkX, spkM, kc2s, ks2c);
+    out(c, ((exp(g, eS), ctE, ctC), c2));
+    in(c, m3: bitstring);
+    if adec(derive(ck2, L_m3, T3), h(T3), m3) = empty then
+    event ServerAcceptsAuth(cX, cM, kc2s, ks2c);
+    out(c, aenc(ks2c, empty, secB_s2c));
+    LEAK_S(eS)
+  ).
+
+let ServerResume =
+  in(c, ((t: bitstring, eC2: G), cr1: bitstring));
+  get sessions(sid, rs: key) suchthat tk(rs) = t in
+  let ckr = mix(ck0, k2b(rs)) in
+  let TR1 = (sid, (t, eC2)) in
+  if adec(derive(ckr, L_r1, TR1), h(TR1), cr1) = empty then
+  new eS2: exponent;
+  let TR2 = (TR1, cr1, exp(g, eS2)) in
+  let ckr2 = mix(ckr, g2b(exp(eC2, eS2))) in
+  let cr2 = aenc(derive(ckr2, L_r2, TR2), h(TR2), empty) in
+  let TR3 = (TR2, cr2) in
+  let rc2s = derive(ckr2, L_c2s, TR3) in
+  out(c, (exp(g, eS2), cr2));
+  in(c, m3: bitstring);
+  if adec(derive(ckr2, L_m3, TR3), h(TR3), m3) = empty then
+  event ServerResumed(rc2s);
+  LEAK_S(eS2).

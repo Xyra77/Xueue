@@ -1,0 +1,12 @@
+(* Skenario FS: semua kunci statis (server dan klien) bocor SETELAH sesi (phase 1). *)
+query attacker(secA_c2s).
+query attacker(secA_s2c).
+query attacker(secB_c2s).
+query attacker(secB_s2c).
+query attacker(secR_c2s).
+query x: G, m: pkey, k1: key, k2: key; inj-event(ClientAccepts(x, m, k1, k2)) ==> inj-event(ServerRuns(x, m, k1, k2)).
+query x: G, m: pkey, k1: key, k2: key; inj-event(ServerAcceptsAuth(x, m, k1, k2)) ==> inj-event(ClientRunsAuth(x, m, k1, k2)).
+query k: key; inj-event(ServerResumed(k)) ==> inj-event(ClientResumeRuns(k)).
+(* kontrol: harus BISA dicapai (ProVerif menjawab "not event(...) is false"); kalau tidak, model vakum *)
+query event(ClientDone).
+query k: key; event(ServerResumed(k)).

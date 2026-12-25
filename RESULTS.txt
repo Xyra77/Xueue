@@ -1,6 +1,264 @@
 Xueue (Go) - hasil ukur
 
 =================================================================================================
+UPGRADE 14 (26 Des 2026): audit rantai serangan putaran 3 (8 celah, PoC), menyisir area yang belum pernah diaudit.
+=================================================================================================
+
+PoC (attack_chain3_test.go, cmd/xueue/attack_chain3_cli_test.go) pada 0.3.0, SEBELUM perbaikan:
+  H  TestPoC3ResumeLinkable          FAIL  dua resume dari jaringan berbeda membawa pengenal terbuka yang sama
+                                           (ID sesi): pengamat menautkan klien lintas IP
+  I  TestPoC3PasswordEnvLingers      FAIL  XUEUE_PASS masih di lingkungan proses setelah dibaca
+  J  TestPoC3PlaintextBeforeAuth     FAIL  58250 potongan plaintext sudah tertulis ke disk sebelum file terautentikasi
+  K  TestPoC3LegacyKDFCostXPW1       FAIL  XPW1 menerima 16 putaran pada memori maksimum (1 GiB x 16 ~ 3,5 menit)
+  L  TestPoC3LegacyKDFCostXUE2       FAIL  sama untuk XUE2 berpassword
+  M  TestPoC3KeyPermissions          FAIL  kunci rahasia berizin 0644 dipakai tanpa peringatan
+  N  TestPoC3TunnelListensEverywhere FAIL  connect -listen 0.0.0.0 membuka tunnel (identitas klien) untuk jaringan
+  O  TestPoC3ForwardWithoutAllow     FAIL  serve -forward tanpa -allow terbuka untuk siapa pun yang punya kunci publik
+SESUDAH: kedelapannya PASS.
+
+H  r1 membawa tiket = SHA3("XCH1/ticket" || rs)[:16] yang berganti setiap resume; sid tidak lagi terlihat. Model
+   ProVerif ikut diperbarui (tk(rs)). Ikut ketahuan saat menambal: newLockedKey menghapus sumbernya, jadi tiket
+   pertama (dihitung sesudahnya) bernilai sama untuk semua sesi; uji ketahanan XCH1 menangkapnya sebelum dikirim.
+I  XUEUE_PASS dan XUEUE_PASS2 dihapus dari lingkungan proses tepat setelah dibaca.
+J  dec menahan plaintext di memori sampai seluruh file terautentikasi (-buffer, default 64 MiB); di atasnya tumpah ke
+   berkas sementara dengan peringatan, yang ditimpa nol sebelum dihapus bila gagal.
+K/L kerja total KDF password lama (memori x putaran) dibatasi 2x batas memori, setara perbaikan C untuk XUE3.
+M  peringatan saat kunci rahasia, kunci privat, atau file password terbaca grup/user lain (seperti ssh).
+N  connect -listen menolak alamat non-loopback kecuali -listen-any.
+O  serve -forward menolak tanpa -allow kecuali -open.
+
+Diperiksa, tidak ada celah: data sampah di ekor file XUE3 ditolak; file sementara dibuat O_EXCL di folder tujuan
+lalu rename (aman terhadap symlink); jendela kirim dan buffer terima XCH1 terbatas; posisi resume diperiksa batasnya;
+stanza penerima maksimal 64; ukuran file siluman XUE2 tidak berpola (potongan terakhir berukuran bebas).
+Diketahui, tidak ditambal (tercatat): header XCH1 memperlihatkan level dan flag autentikasi klien; urutan percobaan
+slot XDN1 bisa terlihat lewat waktu; plaintext di atas -buffer tetap menyentuh disk; SSD dan sistem berkas
+copy-on-write bisa menyimpan salinan lama walau ditimpa nol; Go tidak menjamin penghapusan semua salinan di memori.
+
+=================================================================================================
+UPGRADE 13 (26 Des 2026): audit rantai serangan putaran 2 untuk format langka (4 celah, PoC), XTL1 versi 2 dengan
+titik periksa, kuadrat Montgomery 2x lebih cepat dan perkiraan waktu terhadap GMP.
+=================================================================================================
+
+PoC (attack_chain2_test.go, cmd/xueue/attack_chain2_cli_test.go) pada kode 0.2.0, SEBELUM perbaikan:
+  D  TestPoC2TimeLockForeignState     FAIL  status penyelesaian milik puzzle A diterima untuk puzzle B
+  E  TestPoC2DeniableSizeLeak         FAIL  umpan 10000 byte seharusnya menghasilkan file 131136 byte, file ini
+                                            1835488 byte => isi kedua terbukti ada
+  F  TestPoC2ThresholdBadShareBlocks  FAIL  satu bagian palsu memblokir pembukaan walau 2 bagian jujur tersedia
+  G  TestPoC2TimeLockHugeT            FAIL  dec mulai menghitung 2^42 kuadrat (~150 hari) tanpa peringatan
+SESUDAH: keempatnya PASS. G ditolak dalam 1,6 dtk: "perkiraan 2074h melebihi -max-lock 720h".
+
+D  Berkas status XTL1 kini "XTS1" || SHA3(header) || selesai || y; status file lain ditolak di awal, bukan setelah
+   berhari-hari menghitung.
+E  Ukuran XDN1 kini kelas kontainer 1, 2, 4, 8 ... MiB per slot (atau -capacity pilihan), bukan panjang isi. Umpan
+   10 KB + isi asli 900 KB jatuh di kelas 1 MiB yang sama dengan file berisi umpan saja. Sisa kebocoran: isi asli di
+   kelas yang lebih besar dari umpan; CLI memperingatkan dan menyarankan -capacity yang sama untuk semua file.
+   Ikut ditemukan saat menambal: potongan padding di slot yang lebih besar dari isinya tidak diautentikasi; kini
+   seluruh slot diautentikasi dan padding wajib nol (uji TestDeniableTwoContents menangkapnya).
+F  Pembaca XTH1 mencoba subset k bagian sampai key commitment cocok (maks. 20000 subset) dan melaporkan bagian
+   palsu (BadShares); CLI menampilkan peringatan berisi nomor bagian.
+G  CLI menaksir waktu sebelum mulai dan menolak di atas -max-lock (default 720 jam).
+
+Diperiksa, tidak ada celah: FileID mengikat bagian XTH1 ke header; bagian file lain, ganda, atau dengan k/n beda
+ditolak; stanza XTH1 n = 64 tidak memicu kerja berlebih; XDN1 password salah dan slot kosong memberi jawaban sama.
+Catatan jujur XDN1: urutan percobaan slot (0 lalu 1) bisa membocorkan slot MANA yang terbuka lewat waktu, bukan
+apakah slot lain berisi.
+
+== XTL1 versi 2: titik periksa ==
+34 titik (t/4096, t/512, t/64, lalu tiap t/32). Uji: x diubah satu bit pada puzzle 2^20 kuadrat => ErrTimeLockFake
+tepat di kuadrat ke-256 (t/4096), bukan di akhir. File versi 1 (0.2.0) tetap terbuka.
+
+== kecepatan kuadrat modulo 2048 bit, mesin yang sama (Xeon 2,1 GHz, 1 core) ==
+  math/big Mul+Mod (0.2.0)                          343.000 - 415.000 / dtk
+  math/big Exp dengan eksponen 2^4096 (0.3.0)       769.000 - 864.000 / dtk   (Montgomery berassembly, hasil identik)
+  GMP 6.3.0 mpz_mul + mpz_mod                       859.000 / dtk
+  GMP 6.3.0 mpz_powm eksponen 2^4096                1.286.000 / dtk
+Perkiraan waktu XTL1 di 0.2.0 terlalu optimis sekitar 3,2x terhadap penyerang yang memakai GMP; kini selisihnya
+1,5-1,7x dan CLI menampilkan perkiraan untuk penyerang GMP (dibagi 1,7). Perangkat keras khusus tidak diukur.
+
+=================================================================================================
+UPGRADE 12 (25 Des 2026): format langka (XTH1 ambang, XTL1 kunci-waktu, XDN1 bisa disangkal), XCH1 diperkuat,
+pemindaian differential-linear menyeluruh.
+=================================================================================================
+
+== dlscan: differential-linear menyeluruh, difusi ronde terakhir dikupas (xueueanalyze dlscan) ==
+Setiap perbedaan masukan satu bit diuji terhadap setiap bit beda keluaran (topeng 1 bit) dan paritas setiap pasangan
+bit beda keluaran (topeng 2 bit). Ambang = Bonferroni atas semua uji satu ronde, peluang salah total 1%.
+
+XUE-AE2 (beda nonce, kunci acak tiap sampel, keystream 256 bit dikupas), N = 2^20 pasangan per beda, 128 beda
+(1,3 x 10^8 pasangan per ronde); ambang 1 bit |z| > 5.12 (32768 uji), 2 bit |z| > 5.97 (4,2 juta uji):
+ ronde | beda tembus 1 bit | max|z| 1 bit | beda tembus 2 bit | max|z| 2 bit
+     3 |  128/128          |  90.5        |  128/128          |  90.5         (N = 2^13 sudah cukup)
+     4 |  110/128          |  18.6        |  128/128          |  25.7         (N = 2^13 sudah cukup)
+     5 |    0/128          |   3.91       |    0/128          |   5.38
+     6 |    0/128          |   4.63       |    1/128          |   6.14  <- diuji ulang di bawah: kebetulan
+
+Konfirmasi (satu hipotesis yang sudah ditentukan, benih baru, tanpa koreksi banyak uji):
+  r6 beda 68 -> bit 5,237    N = 2^22  z = -0.15   kebetulan statistik (peluang ~1% sudah diperkirakan)
+  r5 beda 29 -> bit 83,253   N = 2^22  z =  0.07   acak
+  kontrol r4 beda 48 -> bit 111,239: N = 2^16 z = -66.3, N = 2^18 z = -132.4 (bias nyata berlipat dua saat data x4)
+
+Permutasi XUE-P (beda state 512 bit, keluaran 512 bit dikupas), 512 beda; ambang 1 bit |z| > 5.50 (262144 uji),
+2 bit |z| > 6.41 (67 juta uji):
+ ronde | N     | beda tembus 1 bit | max|z| 1 bit | beda tembus 2 bit | max|z| 2 bit
+     3 | 2^16  |  512/512          | 256.0        |  512/512          | 256.0
+     4 | 2^16  |  512/512          |  45.0        |  512/512          |  63.6
+     5 | 2^16  |    0/512          |   4.51       |    0/512          |   5.49
+     5 | 2^18  |    0/512          |   4.91       |    0/512          |   5.64
+     6 | 2^16  |    0/512          |   5.27       |    0/512          |   6.16
+
+Kesimpulan: batas tetap di ronde 4. Serangan differential-linear menyeluruh (semua beda 1 bit, topeng 1 dan 2 bit,
+dengan trik kupas) tidak menembus ronde 5, baik pada XUE-AE2 maupun permutasi telanjang dengan state pilihan.
+Margin tetap 20 dari 24 ronde. Belum diuji: beda multi-bit terpilih, topeng 3 bit ke atas, kunci tetap.
+
+== format langka ==
+XTH1  ambang k-dari-n: semua 10 subset 3-dari-5 membuka; 2 bagian tidak; bagian file lain, ganda, dipalsukan, header
+      diubah, isi diubah semuanya ditolak. CLI: enc -threshold, share, dec -share (penggabung otomatis ikut).
+XTL1  kecepatan kuadrat 2048 bit di mesin ini: ~343.000 per detik (1 jam ~ 1,2 x 10^9 kuadrat). Penyelesaian berhenti
+      lalu dilanjutkan dari status tersimpan memberi y yang sama dengan sekali jalan; header diubah => ErrWrongKey.
+XDN1  satu isi dan dua isi menghasilkan ukuran sama; kedua slot lolos chi-kuadrat byte (< 400, 255 derajat bebas);
+      password salah dan slot kosong memberi jawaban yang sama; tidak dikenali DetectFormat.
+
+== XCH1 diperkuat ==
+Penggusuran: server penuh (2 sesi), keduanya terputus, klien baru masuk, sesi TERTUA digusur (ErrSessionEvicted),
+sesi yang lebih baru tetap ada. Per IP: 12 koneksi diam dari satu IP dengan batas 4 => tepat 8 ditolak, IP lain
+tetap masuk. Anggaran memori: 256 MiB / 256 sesi = 1 MiB per sesi (dulu 4 MiB, total 1 GiB).
+FuzzChannelRecords: 153 ribu urutan record terautentikasi sembarang, tanpa panik atau invarian rusak.
+
+=================================================================================================
+UPGRADE 11 (25 Des 2026): audit rantai serangan. 3 celah ditemukan, dibuktikan dengan PoC, ditambal.
+=================================================================================================
+
+PoC (attack_chain_test.go) pada kode SEBELUM perbaikan:
+  A  TestPoCChainResumeReplayKillsSession  FAIL  server menjawab replay r1 lama (100 byte); sesi klien
+                                                 berakhir dengan "koneksi putus lebih lama dari batas resume"
+  B  TestPoCChainSessionCapBypass          FAIL  40 sesi tercatat server, batas 8
+  C  TestPoCChainArgonCostDoS              FAIL  pembaca masih menghitung Argon2id setelah 3 dtk
+                                                 (1 GiB x 255 putaran, sekitar 5 menit)
+
+SESUDAH perbaikan:
+  A  PASS  replay r1 lama dijawab 0 byte, sesi asli pulih
+  B  PASS  8 sesi berhasil, 32 ditolak
+  C  PASS  ditolak dalam 14 mikrodetik (ErrPasswordCost)
+
+Rantai A: (1) penyerang di jalur membuang m3 resume => server tetap di rahasia lama A dengan versi
+tertunda B, klien sudah pindah ke B; (2) penyerang memutar ulang r1 lama (masih sah di bawah A) =>
+server menimpa B dengan C; (3) resume klien dengan B selalu ditolak => sesi mati permanen.
+Penyerang di jalur memang selalu bisa memutus koneksi, tetapi XCH1 berjanji sesi bertahan saat koneksi
+putus; celah ini mengubah gangguan sementara menjadi kehilangan sesi permanen.
+
+Rantai B: cek "server penuh" dan pencatatan sesi terpisah sejauh satu round trip, dan klien boleh
+menahan m3 sampai HandshakeTimeout (10 dtk) => semua handshake yang dibuka bersamaan lolos cek.
+Digabung dengan memori per sesi (buffer terima sampai 4 MiB, bertahan sampai ResumeTimeout 60 dtk
+setelah putus), memori server tidak lagi dibatasi MaxSessions.
+
+Rantai C: memori Argon2id dibatasi (1 GiB), tetapi putaran tidak; file kiriman orang lain cukup untuk
+membuat proses dekripsi sibuk beberapa menit.
+
+Diperiksa dan tidak ditemukan celah: batas posisi resume (attach), ACK/FIN/BYE di luar urutan, jendela
+kirim, buffer terima, autentikasi klien (-allow butuh bukti kunci privat lewat m3), parser stanza XRC3.
+
+Semua uji: native, race, GOEXPERIMENT=runtimesecret, 386 ok. Fuzz FuzzChannelServerHandshake 25 dtk,
+FuzzStdOpen 15 dtk bersih.
+
+=================================================================================================
+UPGRADE 10 (25 Des 2026): XUE3 mode standar, Argon2id + BLAKE2b sendiri, rilis v0.1.0, SECURITY/CHALLENGE,
+serangan AI lebih kuat, model formal ProVerif XCH1.
+=================================================================================================
+
+######## XUE3 / XRC3
+Referensi tools/xueue_std.py (selftest: semua level, padding, lapisan XUE, password, manipulasi). Go cocok dengan
+referensi pada percobaan pertama: 8 kasus XUE3 (level 1..6, padding, lapisan XUE, AD, batas potongan) + 1 kasus
+password. Uji serangan: bit dibalik di 9 posisi (header, salt, commit, isi), pemotongan, penukaran potongan, AD lain,
+kunci salah, password salah, batas memori Argon2id, MinLevel, padding menyamarkan ukuran, stanza XRC3 dimanipulasi,
+bukan penerima. Fuzz FuzzStdOpen 30 s bersih. CLI: enc -std [-xue] [-p] [-to], dec otomatis.
+Kecepatan (benchmark, 8 MiB): XUE3 1085,6 MB/s; XUE3 + lapisan XUE-AE2 76,6 MB/s.
+
+######## Argon2id dan BLAKE2b (argon2.go, Go murni)
+BLAKE2b-512("abc") = vektor RFC 7693; pemisahan masukan tidak memengaruhi hasil.
+Argon2id: vektor RFC 9106 bagian 5.3 (dengan secret dan ad) cocok. Dibandingkan dengan argon2-cffi (implementasi C
+resmi) untuk 6 kombinasi: p = 1, 2, 3, 4; memori 24..256 KiB (termasuk yang bukan kelipatan 4p); t = 1..3; tag 16..128
+byte (jalur H' panjang). Semua cocok pada percobaan pertama. Default (64 MiB, t=3, p=4): ~0,22 s di 2 vCPU.
+
+######## serangan AI versi kuat: kupas difusi lane (target ae2inv)
+Langkah terakhir setiap ronde XUE-P adalah difusi per lane. Penyerang XUE-AE2 melihat lane 0-1 dan bisa membalik
+difusi pada keduanya tanpa kunci (State.InvDiffusion), sehingga jaringan melihat keluaran S-box ronde terakhir.
+ronde  beda bit   latih   uji     akurasi   z       silang klasik
+3      0          190k    100k    1.0000    316     (sebelumnya tanpa kupas: 0.788)
+4      0          1.9M    400k    0.5857    108.4   18/768 bit, maks |z| 60.0     <- TERTEMBUS
+4      0 dan 64   950k    400k    0.5015    1.91    0/768, 3.48
+4      0 dan 1    950k    400k    0.5006    0.73    0/768, 3.68
+5      0          950k    400k    0.5015    1.89    0/768, 2.98                   <- seperti acak
+Kesimpulan: trik kriptanalis klasik (kupas setengah ronde) + jaringan saraf menembus ronde 4, sama dengan serangan
+kubus nonce; ronde 5 tetap seperti acak dengan 1 juta sampel. Margin terhadap serangan terbaik kami: 20 dari 24.
+Hasil ronde 4 juga terlihat oleh uji bias bit klasik pada fitur yang dikupas, jadi temuan ini terutama datang dari
+pengupasan, bukan dari kecerdasan jaringan. Catatan: distinguisher XUE-P tanpa kunci (upgrade 9) hanya mengukur difusi;
+permutasi tanpa kunci bisa dibalik penuh, jadi itu bukan ukuran keamanan.
+
+######## model formal XCH1 (formal/)
+Model ProVerif: handshake penuh anonim dan dengan autentikasi klien, resume. Skenario FS (semua kunci statis bocor
+setelah sesi) dan PQ (semua rahasia DH dipecahkan, ML-KEM tidak). 8 kueri keamanan + 2 kueri kontrol (FS), 5 + 1 (PQ).
+ProVerif tidak bisa dipasang di lingkungan pengembangan ini; model dijalankan di CI (job formal, sementara
+continue-on-error sampai lolos pertama kali). Hasilnya akan dicatat di sini.
+
+######## rilis dan kebijakan
+.github/workflows/release.yml: tag v* -> uji, biner 7 platform (Linux amd64/arm64 dengan runtime/secret), SHA256SUMS,
+attestation provenance (Sigstore), GitHub Release dengan catatan dari CHANGELOG.md. Disimulasikan lokal: 7 biner
+terbangun, biner Linux melaporkan runtime/secret: true. xueue version. SECURITY.md (pelaporan privat lewat GitHub),
+CHALLENGE.md (5 tingkat + bonus, rekor saat ini, kriteria z > 5 pada data dengan benih rahasia).
+
+=================================================================================================
+UPGRADE 9 (25 Des 2026): serangan AI terhadap Xueue (neural distinguisher gaya Gohr) + pemeriksa silang.
+Mesin: Xeon 2.1 GHz, 2 vCPU, go1.27.5, numpy 2.5 (tanpa GPU).
+=================================================================================================
+
+######## metode
+Data: cmd/xueueanalyze neuralgen. Pasangan keluaran dari dua masukan; label 1 = masukan kedua = masukan pertama XOR
+beda tetap, label 0 = masukan kedua acak. Kunci acak per sampel. Jaringan: MLP 512-256 ReLU, Adam, early stopping pada
+5% data latih (tools/neural_distinguisher.py). Akurasi HANYA dari berkas uji terpisah (benih lain). Signifikansi
+z = (akurasi - 0,5) / sqrt(0,25/N_uji); "terbedakan" bila z > 5.
+Pemeriksa silang (metode berbeda): bias tiap bit fitur antar label, ambang Bonferroni alfa 0,001 (tools/diff_bitstats.py).
+Ulangi: make neural (N=1000000, ~40 menit) atau N=200000 make neural.
+
+######## kalibrasi: Speck32/64 (vektor uji resmi lolos), beda (0x0040, 0x0000), 950k latih
+ronde   akurasi kita   z        Gohr 2019 (ResNet, 10^7 sampel)
+5       0.8753         335.6    0.929
+6       0.6859         166.3    0.788
+7       0.5109         13.8     0.616
+8       0.5003         0.33     0.514      <- kontrol nol: alat TIDAK melaporkan temuan palsu
+Pola sama dengan literatur; MLP kecil dengan data 10x lebih sedikit sedikit lebih lemah. Dengan 19k sampel, ronde 7
+tidak terdeteksi: hasil nol hanya berlaku untuk ukuran data yang diuji.
+
+######## XUE-AE2: nonce pilihan penyerang, 32 byte keystream pertama (ronde-tereduksi)
+ronde  bit beda  latih    uji      akurasi   z        silang klasik (bit lolos / maks |z|)
+1      0         190k     100k     1.0000    316
+2      0         190k     100k     1.0000    316
+3      0         190k     100k     0.7879    182      108/768, 444
+3      64        285k     150k     0.7988    231
+3      127       285k     150k     0.7984    231
+4      0         950k     400k     0.5010    1.23     0/768, 3.15      <- seperti acak
+4      64        285k     150k     0.5003    0.26
+4      127       285k     150k     0.5004    0.29
+5      0         190k     100k     0.4977    -1.47
+Ronde 4 dengan 1 juta sampel: loss latih turun (jaringan menghafal) tetapi akurasi validasi tetap 50%.
+
+######## XUE-P tanpa kunci (known-key: penyerang melihat seluruh 512 bit keluaran)
+ronde  bit beda  akurasi   z        silang klasik
+2      0         1.0000    316
+3      0         0.8048    193      200/1024, 444
+3      384       0.7916    184
+4      0         0.4997    -0.17    0/1024, 3.00      <- seperti acak
+4      384       0.4980    -1.28
+
+######## kesimpulan
+Jaringan saraf menembus 3 dari 24 ronde (XUE-P dan XUE-AE2) dan tidak menemukan pola mulai ronde 4, konsisten di
+tiga posisi beda dan dikonfirmasi metode klasik. Serangan terstruktur yang sudah ada (kubus nonce 2^20, upgrade
+sebelumnya) masih lebih kuat: bocor sampai ronde 4, acak dari ronde 5. Margin terhadap serangan terbaik yang kita
+ketahui: 24 - 4 = 20 ronde. Sebagai perbandingan kasar, alat yang sama menembus 7 dari 22 ronde Speck32/64.
+Batasan: satu kelas serangan (distinguisher diferensial berbasis data), beda satu bit, MLP (bukan ResNet), <= 1 juta
+sampel, tanpa pemulihan kunci. Ini BUKAN bukti keamanan; peneliti yang dibantu AI dengan pendekatan terarah
+(misalnya memanfaatkan struktur lane, derajat aljabar, atau beda multi-bit) bisa menembus lebih jauh.
+
+=================================================================================================
 UPGRADE 8 (25 Des 2026): XCH1, kanal aman di atas TCP (xueue serve / connect).
 Mesin: Xeon 2.1 GHz, 2 vCPU dipakai bersama, go1.27.5.
 =================================================================================================

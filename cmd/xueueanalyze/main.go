@@ -389,6 +389,14 @@ func main() {
 	ncd := flag.Int("ncd", 16, "dimensi kubus nonce (noncecube)")
 	nck := flag.Int("nck", 4, "jumlah key acak (noncecube)")
 	ctn := flag.Int("ct", 400000, "jumlah pengukuran per target (ct)")
+	ngTarget := flag.String("target", "ae2", "neuralgen: speck | ae2 | ae2inv | perm")
+	ngN := flag.Int("samples", 100000, "neuralgen: jumlah sampel")
+	ngDiff := flag.Int("diff", 0, "neuralgen: posisi bit beda pada nonce (ae2) atau state (perm)")
+	ngDiff2 := flag.Int("diff2", -1, "neuralgen: bit beda kedua (ae2/ae2inv), -1 = tidak ada")
+	ngSeed := flag.Uint64("seed", 1, "neuralgen: benih acak (bedakan data latih dan uji)")
+	dlConf := flag.String("confirm", "", "dlscan: uji ulang satu hipotesis beda,i,j (j = -1 untuk satu bit)")
+	dlPairs := flag.Bool("pairs", true, "dlscan: uji juga paritas setiap pasangan bit keluaran (topeng 2 bit)")
+	ngOut := flag.String("o", "data.bin", "neuralgen: berkas keluaran")
 	flag.Parse()
 	def := func(s string) []int {
 		if *rs != "" {
@@ -420,6 +428,27 @@ func main() {
 			rr = parseRounds(*rs)
 		}
 		cmdNonceCube(*ncd, *nck, rr)
+	case "neuralgen":
+		rr := 4
+		if *rs != "" {
+			rr = parseRounds(*rs)[0]
+		}
+		cmdNeuralGen2(*ngTarget, rr, *ngN, *ngDiff, *ngDiff2, *ngSeed, *ngOut)
+	case "dlscan":
+		rr := []int{4, 5, 6}
+		if *rs != "" {
+			rr = parseRounds(*rs)
+		}
+		if *dlConf != "" {
+			var d, i, j int
+			if _, err := fmt.Sscanf(*dlConf, "%d,%d,%d", &d, &i, &j); err != nil {
+				fmt.Fprintln(os.Stderr, "-confirm beda,i,j")
+				os.Exit(2)
+			}
+			cmdDLConfirm(*ngTarget, rr[0], d, i, j, *ngN, *ngSeed)
+			return
+		}
+		cmdDLScan(*ngTarget, rr, *ngN, *dlPairs, *ngSeed)
 	case "all":
 		cmdBranch()
 		cmdBound(*kflag, *rmax)
@@ -432,7 +461,7 @@ func main() {
 		cmdCT(*ctn)
 		fmt.Printf("\nselesai dalam %.0f dtk\n", time.Since(t0).Seconds())
 	default:
-		fmt.Fprintln(os.Stderr, "pakai: nolanalyze [-n N] [-d D] [-nb B] [-t T] [-r R,R,...] avalanche|cube|bias|birthday|stream|branch|bound|noncecube|ct|all")
+		fmt.Fprintln(os.Stderr, "pakai: nolanalyze [-n N] [-d D] [-nb B] [-t T] [-r R,R,...] avalanche|cube|bias|birthday|stream|branch|bound|noncecube|ct|neuralgen|all")
 		os.Exit(2)
 	}
 }

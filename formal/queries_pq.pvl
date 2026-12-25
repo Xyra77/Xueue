@@ -1,0 +1,8 @@
+(* Skenario PQ: penyerang kuantum di masa depan memecahkan SEMUA rahasia Diffie-Hellman (kunci statis X25519 server
+   dan klien serta semua eksponen efemeral), tetapi tidak ML-KEM-768. *)
+query attacker(secA_c2s).
+query attacker(secA_s2c).
+query attacker(secB_c2s).
+query attacker(secB_s2c).
+query attacker(secR_c2s).
+query event(ClientDone).
