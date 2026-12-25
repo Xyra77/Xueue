@@ -1,0 +1,111 @@
+
+== S-box ==
+tabel: [1, 2, 6, 13, 10, 12, 15, 3, 11, 5, 8, 14, 7, 0, 4, 9]
+permutasi: True | titik tetap: [] | S(x)=~x: []
+differential uniformity = 4 (optimal 4) | linearity = 8 (optimal 8)
+branch number diferensial = 3 | linear = 2
+transisi diferensial 1-bit -> 1-bit: tidak ada
+aproksimasi linear 1-bit -> 1-bit (a,b,|W|): [(1, 2, 4), (2, 4, 4), (2, 8, 4), (8, 2, 4)]
+derajat aljabar koordinat output: [2, 3, 3, 3] | 15 komponen: [2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+tiap bit output bergantung ke berapa bit input: [4, 4, 4, 4]
+transisi diferensial berprobabilitas maksimum (4/16): 24
+
+== lapisan difusi ==
+suku per lane: [5, 5, 5, 5] (ganjil => selalu bisa dibalik)
+rotasi: [(11, 14, 41, 116), (13, 84, 96, 105), (29, 32, 55, 92), (63, 67, 98, 117)] | semua rotasi beda antar lane: True
+tiap lane himpunan Sidon (semua selisih unik): [True, True, True, True]
+L^-1(L(x)) = x: True
+L^128 = identitas: True
+difusi penuh (tiap bit output bergantung ke tiap bit input) setelah 3 ronde
+bobot minimum L(x) untuk bobot x = 1, 2, 3 : 5, 8, 9  (jumlah bobot x + L(x) >= 6)
+paritas tiap lane tidak berubah oleh L (sifat umum sirkulan bobot ganjil): True
+
+== mesin numpy vs implementasi referensi ==
+   1 ronde: cocok
+   2 ronde: cocok
+   3 ronde: cocok
+   8 ronde: cocok
+  24 ronde: cocok
+
+== avalanche per ronde (512 bit masukan x 512 bit keluaran, 256 sampel tiap pasangan) ==
+ ronde | rata2 flip |  min  |  max  | max|z| | #|z|>5 | tiap bit mempengaruhi tiap bit
+     1 |   0.0250   | 0.000 | 1.000 |  16.0 | 257019 | belum
+     2 |   0.2005   | 0.000 | 0.828 |  16.0 | 185442 | belum
+     3 |   0.4893   | 0.047 | 0.711 |  14.5 |   4861 | ya
+     4 |   0.5001   | 0.352 | 0.637 |   4.8 |      0 | ya
+     5 |   0.5000   | 0.352 | 0.633 |   4.8 |      0 | ya
+     6 |   0.5001   | 0.367 | 0.641 |   4.5 |      0 | ya
+     7 |   0.5000   | 0.355 | 0.641 |   4.6 |      0 | ya
+     8 |   0.5000   | 0.352 | 0.633 |   4.8 |      0 | ya
+    10 |   0.5000   | 0.367 | 0.637 |   4.4 |      0 | ya
+    12 |   0.5001   | 0.344 | 0.637 |   5.0 |      0 | ya
+    16 |   0.4999   | 0.363 | 0.637 |   4.4 |      0 | ya
+    24 |   0.5000   | 0.363 | 0.637 |   4.4 |      0 | ya
+  (acak ideal: rata2 0.5; max|z| sekitar 4.5; #|z|>5 sekitar 0)
+
+== tes kubus (jumlah XOR keluaran atas 2^20 masukan; 0 = distinguisher, ~256 = acak) ==
+ kubus                    r=1   r=2   r=3   r=4   r=5   r=6   r=8   
+ acak #1                  0     0     0     10    278   260   262   
+ acak #2                  0     0     0     42    274   261   260   
+ acak #3                  0     0     0     15    254   268   236   
+ lane0 kolom 0..19        0     0     0     0     239   259   283   
+ kolom 0..4 x 4 lane      0     0     0     0     266   259   250   
+  (bit keluaran dengan jumlah != 0, dari 512)
+
+== statistik ==
+tabrakan hash terpotong 24 bit (8 percobaan): rata2 4663 hash sampai tabrakan pertama, harapan acak sekitar 5134 (simpangan rata2 sekitar 950)  [29 dtk]
+keystream 131072 byte: frekuensi bit-1 = 0.49934 (harapan 0.5 +- 0.001), chi-kuadrat byte = 266 (harapan 255 +- 23)
+bias keluaran permutasi untuk input terstruktur (counter 16 bit di lane 0, sisanya nol):
+ ronde | max|z| frekuensi bit-1 | #bit dengan |z|>4.5 (dari 512)
+     1 |    256.0             | 325
+     2 |    256.0             | 20
+     3 |      4.0             | 0
+     4 |      3.3             | 0
+     5 |      2.7             | 0
+     6 |      3.2             | 0
+     7 |      2.8             | 0
+     8 |      3.2             | 0
+    10 |      2.9             | 0
+    12 |      2.7             | 0
+    16 |      2.6             | 0
+    24 |      2.8             | 0
+
+== jalur diferensial 2 ronde, S-box aktif minimum (mulai dari batas 30) ==
+  diff r=2: ada jalur dengan 6 S-box aktif (1.2s)
+  diff r=2: TIDAK ADA jalur <= 5 S-box aktif (0.1s)  => minimum = 6 (terbukti)
+hasil: 6 (terbukti minimum)
+  => probabilitas jalur terbaik <= 2^-12 (tiap S-box aktif paling banyak 2^-2)
+
+== jalur linear 2 ronde, S-box aktif minimum (mulai dari batas 30) ==
+  lin r=2: ada jalur dengan 6 S-box aktif (0.9s)
+  lin r=2: TIDAK ADA jalur <= 5 S-box aktif (0.1s)  => minimum = 6 (terbukti)
+hasil: 6 (terbukti minimum)
+  => |korelasi| jalur terbaik <= 2^-6 (tiap S-box aktif paling banyak 2^-1)
+
+== jalur 3 ronde (dibatasi 45 dtk per jenis; bukti penuh butuh jauh lebih lama) ==
+
+== jalur diferensial 3 ronde, S-box aktif minimum (mulai dari batas 60) ==
+  diff r=3: ada jalur dengan 39 S-box aktif (12.0s)
+  diff r=3: ada jalur dengan 31 S-box aktif (0.1s)
+  diff r=3: ada jalur dengan 30 S-box aktif (0.1s)
+  (dihentikan setelah 45 dtk; angka terakhir = batas atas, bukti belum selesai)
+
+== jalur linear 3 ronde, S-box aktif minimum (mulai dari batas 60) ==
+  lin r=3: ada jalur dengan 38 S-box aktif (2.3s)
+  lin r=3: ada jalur dengan 32 S-box aktif (1.3s)
+  lin r=3: ada jalur dengan 27 S-box aktif (4.7s)
+  lin r=3: ada jalur dengan 25 S-box aktif (15.3s)
+  (dihentikan setelah 45 dtk; angka terakhir = batas atas, bukti belum selesai)
+
+== validasi model trail terhadap implementasi ==
+  diff: 25/25 jalur sah acak (3 ronde, dibangun dari implementasi) diterima model SAT
+  lin: 25/25 jalur sah acak (3 ronde, dibangun dari implementasi) diterima model SAT
+  diff: jalur minimum 2 ronde (6 S-box aktif, terbukti=True) konsisten dengan implementasi: True
+  lin: jalur minimum 2 ronde (6 S-box aktif, terbukti=True) konsisten dengan implementasi: True
+  cek empiris diferensial 2 ronde: prediksi jalur tunggal 2^-12.0; terukur 510/2097152 = 2^-12.0 (harus >= prediksi, karena jalur lain ikut menambah)
+
+selesai dalam 144 dtk
+
+real	2m24.469s
+user	2m19.961s
+sys	0m2.821s

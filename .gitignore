@@ -31,3 +31,7 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# NOL (arsip)
+/nol/nol
+/nol/cmd/nol/nol

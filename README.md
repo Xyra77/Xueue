@@ -25,7 +25,8 @@
   <a href="#cara-kerja">Cara kerja</a> ·
   <a href="#status-keamanan">Keamanan</a> ·
   <a href="SPEC.md">Spesifikasi</a> ·
-  <a href="REVIEW.md">Untuk reviewer</a>
+  <a href="REVIEW.md">Untuk reviewer</a> ·
+  <a href="nol/">NOL (versi lama)</a>
 </p>
 
 > [!WARNING]
@@ -222,14 +223,23 @@ cmd/xueue                             CLI
 cmd/xueueanalyze                      alat serang-diri (waktu konstan, batas jalur, kubus nonce)
 tools/                                referensi Python (sumber kebenaran) dan generator vektor uji
 testdata/legacy                       file asli dari versi NOL terakhir
+nol/                                  arsip NOL, pendahulu Xueue (modul Go tersendiri)
 ```
 
 Build dan uji Go tidak butuh Python. Generator vektor butuh `python3` dan paket `cryptography`.
 
-## Riwayat
+## Riwayat: NOL
 
-Xueue dulu bernama **NOL**. File terenkripsi NOL (NOL3, NOL2, NOL1) masih bisa dibuka; `xueue dec` mengenalinya
-otomatis. Semua keluaran baru memakai format Xueue.
+Xueue dulu bernama **NOL**. Kode NOL versi terakhir disimpan utuh di folder [`nol/`](nol/), lengkap dengan README,
+CLI, referensi Python, dan ujinya, sebagai modul Go tersendiri (`github.com/Xyra77/Xueue/nol`):
+
+```bash
+cd nol && go test ./... && go build -o nol ./cmd/nol
+```
+
+Ganti nama ke Xueue bersifat total (awalan IV, penanda file, dan label KDF berubah), jadi keluaran Xueue berbeda dari
+NOL. File terenkripsi NOL (NOL3, NOL2, NOL1) tetap bisa dibuka: `xueue dec` mengenalinya otomatis dan memakai mode
+kompatibel hanya-baca. Ini diuji dengan file asli buatan NOL di [`testdata/legacy`](testdata/legacy).
 
 ## Lisensi
 

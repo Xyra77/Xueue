@@ -37,6 +37,14 @@ jobs:
       - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=1 GOEXPERIMENT=runtimesecret go test -count=1 -run TestMemScan -v .
       - run: XUEUE_MEMSCAN=1 XUEUE_MEMSCAN_STRICT=1 XUEUE_MEMSCAN_MODES=xue1 go test -count=1 -run TestMemScan -v .
       - run: GOEXPERIMENT=runtimesecret go build -o xueue ./cmd/xueue && ./xueue doctor
+  nol-archive:
+    # arsip NOL di nol/ adalah modul terpisah; pastikan tetap bisa dibangun dan diuji
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: cd nol && go vet ./... && go test -count=1 ./...
   windows-macos:
     strategy:
       matrix:

@@ -1,6 +1,7 @@
-.PHONY: speed be build test race fuzz bench cover analyze bound ct gen
+.PHONY: speed be build test race fuzz bench cover analyze bound ct gen nol build-secret test-secret memscan
 build:   ; go build -o xueue ./cmd/xueue
 build-secret: ; GOEXPERIMENT=runtimesecret go build -o xueue ./cmd/xueue   # disarankan di linux/amd64 dan linux/arm64
+nol:          ; cd nol && go vet ./... && go test -count=1 ./...   # arsip NOL (modul terpisah)
 test-secret:  ; GOEXPERIMENT=runtimesecret go test -count=1 ./...
 memscan:      ; XUEUE_MEMSCAN=1 go test -count=1 -run TestMemScan -v . ; XUEUE_MEMSCAN=1 GOEXPERIMENT=runtimesecret go test -count=1 -run TestMemScan -v .
 test:    ; go vet ./... && go test -count=1 ./...
